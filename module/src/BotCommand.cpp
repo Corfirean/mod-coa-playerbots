@@ -1,6 +1,7 @@
 #include "training/TrainingArenaManager.h"
 #include "BotGear.h"
 #include "BotAI.h"
+#include "BotBattlegroundHumanlike.h"
 #include "BotMovement.h"
 #include "BotBattlegroundFill.h"
 #include "BotEconomy.h"
@@ -20,19 +21,251 @@
 #include "BotTalentBuilds.h"
 #include "Chat.h"
 #include "CommandScript.h"
+#include "Creature.h"
 #include "GameTime.h"
+#include "Group.h"
+#include "InstanceScript.h"
+#include "Item.h"
 #include "LFGMgr.h"
+#include "Log.h"
+#include "Map.h"
+#include "MotionMaster.h"
 #include "ObjectAccessor.h"
 #include "ObjectGuid.h"
 #include "PathGenerator.h"
 #include "Player.h"
+#include "PlayerScript.h"
+#include "Spell.h"
+#include "ClassSpecRoles.h"
+#include "SpellAuras.h"
+#include "SpellAuraEffects.h"
+#include "engine/CastGuard.h"
+#include "Timer.h"
 #include "RBAC.h"
 #include "ScriptMgr.h"
+#include "UnitScript.h"
+#include "AllBattlegroundScript.h"
+#include "Battleground.h"
+#include "World.h"
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <deque>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 using namespace Acore::ChatCommands;
+
+namespace
+{
+struct BotCombatCounters
+{
+    uint64 damage = 0;
+    uint64 dungeonDamage = 0;
+    uint64 healing = 0;
+    uint32 hits = 0;
+    uint32 kills = 0;
+    uint32 dungeonKills = 0;
+    uint32 deaths = 0;
+    uint64 damageTaken = 0;
+    uint64 coldDamage = 0;
+    uint32 coldMaxStacks = 0;
+    uint32 coldRemovals = 0;
+    uint32 lastSampleMs = 0;
+    std::deque<std::pair<uint32, std::string>> survival;
+    ObjectGuid lastTarget;
+};
+
+std::mutex combatCountersMutex;
+std::unordered_map<ObjectGuid, BotCombatCounters> combatCounters;
+std::atomic<bool> collectingCombatCounters{false};
+}
+
+class coa_bot_battleground_observer : public AllBattlegroundScript
+{
+public:
+    coa_bot_battleground_observer() : AllBattlegroundScript("coa_bot_battleground_observer",
+        {ALLBATTLEGROUNDHOOK_ON_BATTLEGROUND_UPDATE_PLAYER_SCORE}) { }
+
+    void OnBattlegroundUpdatePlayerScore(Battleground* bg, Player* player, uint32 type, uint32 value) override
+    {
+        if (type == SCORE_FLAG_CAPTURES)
+            BotBattlegroundHumanlike::RecordCapture(player, bg, value);
+    }
+};
+
+class coa_bot_graveyard_observer : public PlayerScript
+{
+public:
+    coa_bot_graveyard_observer() : PlayerScript("coa_bot_graveyard_observer",
+        {PLAYERHOOK_ON_SPELL_CAST}) { }
+
+    void OnPlayerSpellCast(Player* player, Spell* spell, bool triggered) override
+    {
+        if (spell && spell->GetSpellInfo()->Id == SPELL_RESURRECTION_VISUAL)
+            BotBattlegroundHumanlike::RecordGraveyardWave(player);
+        else if (spell && triggered && spell->GetSpellInfo()->Id == SPELL_SPIRIT_HEAL_MANA)
+            BotBattlegroundHumanlike::RecordGraveyardWave(player, true);
+    }
+};
+
+class coa_bot_combat_observer : public UnitScript
+{
+public:
+    coa_bot_combat_observer() : UnitScript("coa_bot_combat_observer", true,
+        { UNITHOOK_ON_DAMAGE, UNITHOOK_ON_HEAL, UNITHOOK_ON_UNIT_DEATH, UNITHOOK_ON_UNIT_UPDATE,
+            UNITHOOK_ON_PERIODIC_DAMAGE_RESULT, UNITHOOK_ON_AURA_REMOVE }) { }
+
+    void OnDamage(Unit* attacker, Unit* victim, uint32& amount) override
+    {
+        if (!collectingCombatCounters.load(std::memory_order_relaxed))
+            return;
+        if (!victim || !amount)
+            return;
+        std::lock_guard lock(combatCountersMutex);
+        if (auto taken = combatCounters.find(victim->GetGUID()); taken != combatCounters.end())
+            taken->second.damageTaken += std::min<uint32>(amount, victim->GetHealth());
+        Player* bot = attacker ? attacker->GetCharmerOrOwnerPlayerOrPlayerItself() : nullptr;
+        if (!bot || !bot->IsBot())
+            return;
+        auto found = combatCounters.find(bot->GetGUID());
+        if (found == combatCounters.end())
+            return;
+        uint32 applied = std::min<uint32>(amount, victim->GetHealth());
+        found->second.damage += applied;
+        found->second.lastTarget = victim->GetGUID();
+        ++found->second.hits;
+        if (victim->FindMap() && victim->GetMap()->IsDungeon())
+            found->second.dungeonDamage += applied;
+    }
+
+    void OnHeal(Unit* healer, Unit* target, uint32& amount) override
+    {
+        if (!collectingCombatCounters.load(std::memory_order_relaxed))
+            return;
+        if (healer && target && healer->GetMapId() == 576 && healer->ToCreature()
+            && healer->ToCreature()->GetEntry() == 28231)
+            LOG_INFO("module.coa-playerbots", "NEXUS_ENEMY_HEAL healer={} target={} effective={}",
+                healer->GetGUID().GetCounter(), target->GetGUID().GetCounter(),
+                std::min<uint32>(amount, target->GetMaxHealth() - target->GetHealth()));
+        Player* bot = healer ? healer->GetCharmerOrOwnerPlayerOrPlayerItself() : nullptr;
+        if (!bot || !bot->IsBot() || !target || !amount)
+            return;
+        std::lock_guard lock(combatCountersMutex);
+        auto found = combatCounters.find(bot->GetGUID());
+        if (found != combatCounters.end())
+            found->second.healing += std::min<uint32>(amount, target->GetMaxHealth() - target->GetHealth());
+    }
+
+    void OnUnitDeath(Unit* victim, Unit* killer) override
+    {
+        if (!collectingCombatCounters.load(std::memory_order_relaxed))
+            return;
+        if (victim && victim->IsPlayer())
+        {
+            std::lock_guard lock(combatCountersMutex);
+            if (auto found = combatCounters.find(victim->GetGUID()); found != combatCounters.end())
+            {
+                ++found->second.deaths;
+                for (auto const& sample : found->second.survival)
+                    if (getMSTime() - sample.first <= 20000)
+                        LOG_INFO("module.coa-playerbots", "NEXUS_DEATH_CONTEXT {}", sample.second);
+            }
+        }
+        Player* bot = killer ? killer->GetCharmerOrOwnerPlayerOrPlayerItself() : nullptr;
+        Creature* killed = victim ? victim->ToCreature() : nullptr;
+        if (!bot || !bot->IsBot() || !killed)
+            return;
+        std::lock_guard lock(combatCountersMutex);
+        auto found = combatCounters.find(bot->GetGUID());
+        if (found == combatCounters.end())
+            return;
+        ++found->second.kills;
+        if (killed->GetMap()->IsDungeon())
+            ++found->second.dungeonKills;
+        LOG_INFO("module.coa-playerbots", "BOT_CREATURE_KILL guid={} entry={} map={} instance={}",
+            bot->GetGUID().GetCounter(), killed->GetEntry(), killed->GetMapId(), killed->GetInstanceId());
+    }
+
+    void OnPeriodicDamageResult(Unit* target, Unit*, uint32 damage, SpellInfo const* info) override
+    {
+        if (!collectingCombatCounters.load(std::memory_order_relaxed) || !target || !info || info->Id != 48095)
+            return;
+        std::lock_guard lock(combatCountersMutex);
+        if (auto found = combatCounters.find(target->GetGUID()); found != combatCounters.end())
+        {
+            found->second.coldDamage += damage;
+            LOG_INFO("module.coa-playerbots", "NEXUS_COLD_DAMAGE guid={} amount={}",
+                target->GetGUID().GetCounter(), damage);
+        }
+    }
+
+    void OnAuraRemove(Unit* target, AuraApplication* application, AuraRemoveMode mode) override
+    {
+        if (!collectingCombatCounters.load(std::memory_order_relaxed) || !target || !application
+            || application->GetBase()->GetId() != 48095)
+            return;
+        std::lock_guard lock(combatCountersMutex);
+        if (auto found = combatCounters.find(target->GetGUID()); found != combatCounters.end())
+        {
+            ++found->second.coldRemovals;
+            uint32 stacks = application->GetBase()->GetStackAmount();
+            found->second.coldMaxStacks = std::max(found->second.coldMaxStacks, stacks);
+            LOG_INFO("module.coa-playerbots", "NEXUS_COLD_REMOVE guid={} mode={} alive={} moving={} stacks={}",
+                target->GetGUID().GetCounter(), uint32(mode), uint32(target->IsAlive()), uint32(target->isMoving()),
+                stacks);
+        }
+    }
+
+    void OnUnitUpdate(Unit* unit, uint32) override
+    {
+        if (!collectingCombatCounters.load(std::memory_order_relaxed) || !unit || !unit->IsPlayer()
+            || !unit->FindMap() || unit->GetMapId() != 576)
+            return;
+        Player* bot = unit->ToPlayer();
+        uint32 now = getMSTime();
+        {
+            std::lock_guard lock(combatCountersMutex);
+            auto found = combatCounters.find(bot->GetGUID());
+            if (found == combatCounters.end() || now - found->second.lastSampleMs < 1000)
+                return;
+            found->second.lastSampleMs = now;
+        }
+        Aura* cold = bot->GetAura(48095);
+        uint32 stacks = cold ? cold->GetStackAmount() : 0;
+        Player* healer = nullptr;
+        if (Group* group = bot->GetGroup())
+            for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
+                if (Player* member = ref->GetSource(); member && member->IsAlive()
+                    && BotAI::GetRoleForClassSpec(member->getClass(),
+                        member->GetPlayerSetting("core.ascension_active_spec", 0).value) == BotRole::Healer)
+                    healer = member;
+        std::string snapshot = Acore::StringFormat(
+            "guid={} time={} hp={} mana={} cold={} rooted={} spell={} castMs={} x={} y={} z={} "
+            "healerDist={} healerLos={} owner={} recovering={}", bot->GetGUID().GetCounter(), now,
+            bot->GetHealth(), bot->GetPower(POWER_MANA), stacks, uint32(bot->HasUnitState(UNIT_STATE_ROOT)),
+            BotAI::CastGuard::CurrentSpellId(bot), BotAI::CastGuard::CurrentSpellRemainingMs(bot),
+            bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(),
+            healer && bot->IsInMap(healer) ? bot->GetDistance(healer) : -1.0f,
+            uint32(healer && bot->IsInMap(healer) && bot->IsWithinLOSInMap(healer)),
+            uint32(BotMovement::CurrentOwner(bot)), uint32(BotAI::IsNexusRecoveryPending(bot)));
+        {
+            std::lock_guard lock(combatCountersMutex);
+            auto found = combatCounters.find(bot->GetGUID());
+            if (found == combatCounters.end())
+                return;
+            auto& counters = found->second;
+            counters.coldMaxStacks = std::max(counters.coldMaxStacks, stacks);
+            counters.survival.emplace_back(now, snapshot);
+            while (!counters.survival.empty() && now - counters.survival.front().first > 20000)
+                counters.survival.pop_front();
+        }
+        LOG_INFO("module.coa-playerbots", "NEXUS_SURVIVAL {}", snapshot);
+    }
+};
 
 class botcmd_commandscript : public CommandScript
 {
@@ -67,6 +300,12 @@ public:
             { "attack",       HandleBotAttackCommand,       rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "setrole",      HandleBotSetRoleCommand,      rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "checkrole",    HandleBotCheckRoleCommand,    rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
+            { "combatstats",  HandleBotCombatStatsCommand,  rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
+            { "dungeonstate", HandleBotDungeonStateCommand, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
+            { "bgstat", HandleBotBGStateCommand, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
+            { "bgpair", HandleBotBGPairCommand, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
+            { "bgdoors", HandleBotBGDoorsCommand, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
+            { "bgpath", HandleBotBGPathCommand, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "profile",      HandleBotProfileCommand,      rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "resources",    HandleBotResourcesCommand,    rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "strategy",     HandleBotStrategyCommand,     rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
@@ -249,13 +488,20 @@ public:
         lfg::LfgDungeonSet dungeons;
         dungeons.insert(dungeonId);
         lfg::LfgLockMap const locks = sLFGMgr->GetLockedDungeons(bot->GetGUID());
-        auto lockItr = locks.find(dungeonId);
-        lfg::LfgQueuePolicy policy;
-        sScriptMgr->OnResolveLfgQueuePolicy(bot->GetGUID(), policy);
+        auto lockItr = std::find_if(locks.begin(), locks.end(), [dungeonId](auto const& entry)
+        {
+            return (entry.first & 0x00FFFFFF) == dungeonId;
+        });
+        uint32 previousState = sLFGMgr->GetState(bot->GetGUID());
+        if (handler)
+            handler->PSendSysMessage("BotMgr: Dungeon Finder guid {}: permission={}, sessionExpansion={}, maxExpansion={}.",
+                charLowGuid, bot->GetSession()->HasPermission(rbac::RBAC_PERM_JOIN_DUNGEON_FINDER),
+                uint32(bot->GetSession()->Expansion()), sWorld->getIntConfig(CONFIG_LFG_MAX_EXPANSION));
         sLFGMgr->JoinLfg(bot, roleBit, dungeons, "");
         if (handler)
-            handler->PSendSysMessage("BotMgr: lfg state before {} after {}; lock status of dungeon {}: {}; queue mode {}; deserter aura {}; in group {}; options {}.",
-                0, uint32(sLFGMgr->GetState(bot->GetGUID())), dungeonId, lockItr == locks.end() ? -1 : int32(lockItr->second), uint32(policy.compositionMode),
+            handler->PSendSysMessage("BotMgr: lfg state before {} after {}; lock status of dungeon {}: {}; deserter aura {}; in group {}; options {}.",
+                previousState, uint32(sLFGMgr->GetState(bot->GetGUID())), dungeonId,
+                lockItr == locks.end() ? -1 : int32(lockItr->second),
                 bot->HasAura(lfg::LFG_SPELL_DUNGEON_DESERTER), bot->GetGroup() != nullptr, uint32(sLFGMgr->GetOptions()));
         BotLfgFill::WatchForProposal(bot);
         if (handler)
@@ -457,9 +703,9 @@ public:
         return true;
     }
 
-    static bool HandleBotInviteCommand(ChatHandler* handler, ObjectGuid::LowType charLowGuid, std::string targetName)
+    static bool HandleBotInviteCommand(ChatHandler* handler, ObjectGuid::LowType charLowGuid, Tail targetName)
     {
-        sBotMgr->Invite(charLowGuid, targetName, handler);
+        sBotMgr->Invite(charLowGuid, std::string(targetName), handler);
         return true;
     }
 
@@ -577,6 +823,156 @@ public:
     static bool HandleBotCheckRoleCommand(ChatHandler* handler, ObjectGuid::LowType charLowGuid)
     {
         sBotMgr->CheckRole(charLowGuid, handler);
+        return true;
+    }
+
+    static bool HandleBotCombatStatsCommand(ChatHandler* handler, ObjectGuid::LowType charLowGuid,
+        Optional<std::string> operation)
+    {
+        Player* bot = sBotMgr->FindBotPlayer(charLowGuid);
+        if (!bot)
+            return false;
+        BotCombatCounters counters;
+        bool watching = false;
+        {
+            std::lock_guard lock(combatCountersMutex);
+            if (operation && *operation == "reset")
+            {
+                combatCounters[bot->GetGUID()] = {};
+                collectingCombatCounters.store(true, std::memory_order_relaxed);
+            }
+            else if (operation && *operation == "clear")
+            {
+                combatCounters.erase(bot->GetGUID());
+                collectingCombatCounters.store(!combatCounters.empty(), std::memory_order_relaxed);
+            }
+            else if (operation)
+                return false;
+            if (auto found = combatCounters.find(bot->GetGUID()); found != combatCounters.end())
+            {
+                counters = found->second;
+                watching = true;
+            }
+        }
+        uint32 equipped = 0;
+        uint32 broken = 0;
+        for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
+            if (Item* item = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+            {
+                ++equipped;
+                broken += item->GetUInt32Value(ITEM_FIELD_MAXDURABILITY) > 0
+                    && item->GetUInt32Value(ITEM_FIELD_DURABILITY) == 0;
+            }
+        Unit* lastTarget = !bot->FindMap() || counters.lastTarget.IsEmpty()
+            ? nullptr : ObjectAccessor::GetUnit(*bot, counters.lastTarget);
+        handler->PSendSysMessage("BOT_COMBAT_STATS guid={} watching={} damage={} hits={} kills={} dungeonDamage={} "
+            "dungeonKills={} healing={} map={} instance={} group={} alive={} equipped={} "
+            "targetEntry={} targetHealth={} targetMaxHealth={} targetGuid={} deaths={} combat={} health={} "
+            "maxHealth={} mana={} maxMana={} x={} y={} z={} broken={} canFly={} flying={} falling={} "
+            "rooted={} stunned={} controlled={} owner={} motion={} damageTaken={} coldDamage={} "
+            "coldMaxStacks={} coldRemovals={} wipes={} recovering={}",
+            charLowGuid, uint32(watching), counters.damage, counters.hits, counters.kills,
+            counters.dungeonDamage, counters.dungeonKills,
+            counters.healing, bot->GetMapId(), bot->GetInstanceId(),
+            bot->GetGroup() ? bot->GetGroup()->GetGUID().GetCounter() : 0,
+            uint32(bot->IsAlive()), equipped, lastTarget ? lastTarget->GetEntry() : 0,
+            lastTarget ? lastTarget->GetHealth() : 0, lastTarget ? lastTarget->GetMaxHealth() : 0,
+            lastTarget ? lastTarget->GetGUID().GetCounter() : 0, counters.deaths, uint32(bot->IsInCombat()),
+            bot->GetHealth(), bot->GetMaxHealth(), bot->GetPower(POWER_MANA), bot->GetMaxPower(POWER_MANA),
+            bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(), broken, uint32(bot->CanFly()),
+            uint32(bot->IsFlying()), uint32(bot->IsFalling()), uint32(bot->HasUnitState(UNIT_STATE_ROOT)),
+            uint32(bot->HasUnitState(UNIT_STATE_STUNNED)), uint32(BotMovement::IsExternallyControlled(bot)),
+            uint32(BotMovement::CurrentOwner(bot)), uint32(bot->GetMotionMaster()->GetCurrentMovementGeneratorType()),
+            counters.damageTaken, counters.coldDamage, counters.coldMaxStacks, counters.coldRemovals,
+            BotAI::GetNexusWipes(bot), uint32(BotAI::IsNexusRecoveryPending(bot)));
+        return true;
+    }
+
+    static bool HandleBotBGStateCommand(ChatHandler* handler, ObjectGuid::LowType charLowGuid)
+    {
+        handler->PSendSysMessage("{}", BotBattlegroundHumanlike::Snapshot(charLowGuid));
+        handler->PSendSysMessage("{}", BotBattlegroundHumanlike::Recent(charLowGuid));
+        return true;
+    }
+
+    static bool HandleBotBGPairCommand(ChatHandler* handler, uint32 guid, uint32 target)
+    {
+        handler->PSendSysMessage("{}", BotBattlegroundHumanlike::InspectPair(guid, target));
+        return true;
+    }
+
+    static bool HandleBotBGDoorsCommand(ChatHandler* handler, uint32 guid)
+    {
+        handler->PSendSysMessage("{}", BotBattlegroundHumanlike::InspectDoors(guid));
+        return true;
+    }
+
+    static bool HandleBotBGPathCommand(ChatHandler* handler, uint32 guid,
+        float x, float y, float z, float endX, float endY, float endZ)
+    {
+        auto bot = sBotMgr->FindBotPlayer(guid);
+        if (!bot || !bot->FindMap() || !bot->InBattleground())
+            return false;
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)
+            || !std::isfinite(endX) || !std::isfinite(endY) || !std::isfinite(endZ)
+            || std::hypot(endX - x, endY - y) > 1000)
+            return false;
+        bot->UpdateAllowedPositionZ(x, y, z);
+        bot->UpdateAllowedPositionZ(endX, endY, endZ);
+        PathGenerator path(bot);
+        bool calculated = path.CalculatePath(x, y, z, endX, endY, endZ, false);
+        auto end = path.GetActualEndPosition();
+        bool clear = bot->GetMap()->isInLineOfSight(x, y, z + 1, endX, endY, endZ + 1,
+            bot->GetPhaseMask(), LINEOFSIGHT_ALL_CHECKS, VMAP::ModelIgnoreFlags(0));
+        handler->PSendSysMessage("BOT_BG_PATH guid={} instance={} status={} fromX={} fromY={} fromZ={} "
+            "toX={} toY={} toZ={} calculated={} type={} points={} endX={} endY={} endZ={} clear={}",
+            guid, bot->GetInstanceId(), uint32(bot->GetBattleground()->GetStatus()), x, y, z,
+            endX, endY, endZ, uint32(calculated), uint32(path.GetPathType()), path.GetPath().size(),
+            end.x, end.y, end.z, uint32(clear));
+        return true;
+    }
+
+    static bool HandleBotDungeonStateCommand(ChatHandler* handler, ObjectGuid::LowType charLowGuid)
+    {
+        Player* bot = sBotMgr->FindBotPlayer(charLowGuid);
+        if (!bot || !bot->FindMap())
+            return false;
+        InstanceMap* map = bot->GetMap()->ToInstanceMap();
+        InstanceScript* instance = map ? map->GetInstanceScript() : nullptr;
+        std::ostringstream states;
+        if (instance)
+            for (uint32 index = 0; index < instance->GetEncounterCount(); ++index)
+            {
+                if (index)
+                    states << ',';
+                states << uint32(instance->GetBossState(index));
+            }
+        Group* group = bot->GetGroup();
+        handler->PSendSysMessage("BOT_DUNGEON_STATE guid={} map={} instance={} difficulty={} group={} "
+            "lfgState={} completedMask={} bossStates={}", charLowGuid, bot->GetMapId(), bot->GetInstanceId(),
+            uint32(bot->GetMap()->GetDifficulty()), group ? group->GetGUID().GetCounter() : 0,
+            group ? uint32(sLFGMgr->GetState(group->GetGUID())) : 0,
+            instance ? instance->GetCompletedEncounterMask() : 0, states.str());
+        if (bot->GetMapId() == 576)
+            for (uint32 entry : { 26731, 26928, 26929, 26930, 26763, 26794, 26723 })
+                if (Creature* creature = bot->FindNearestCreature(entry, 1000.0f, true))
+                {
+                    Position const& home = creature->GetHomePosition();
+                    float projectedZ = home.GetPositionZ();
+                    if (!bot->CanFly())
+                        bot->UpdateAllowedPositionZ(home.GetPositionX(), home.GetPositionY(), projectedZ);
+                    handler->PSendSysMessage("BOT_DUNGEON_ACTOR observer={} entry={} guid={} health={} maxHealth={} "
+                        "x={} y={} z={} homeX={} homeY={} homeZ={} attackable={} selectable={} combat={} "
+                        "split={} fireDead={} frostDead={} arcaneDead={} projectedZ={} los={}", charLowGuid, entry,
+                        creature->GetGUID().GetCounter(), creature->GetHealth(), creature->GetMaxHealth(),
+                        creature->GetPositionX(), creature->GetPositionY(), creature->GetPositionZ(),
+                        home.GetPositionX(), home.GetPositionY(), home.GetPositionZ(),
+                        uint32(bot->IsValidAttackTarget(creature)),
+                        uint32(!creature->HasUnitFlag(UNIT_FLAG_NOT_SELECTABLE)), uint32(creature->IsInCombat()),
+                        uint32(creature->HasAura(47710)), uint32(creature->HasAura(47711)),
+                        uint32(creature->HasAura(47712)), uint32(creature->HasAura(47713)), projectedZ,
+                        uint32(bot->IsWithinLOSInMap(creature)));
+                }
         return true;
     }
 
@@ -845,12 +1241,13 @@ public:
         return true;
     }
 
-    static bool HandleBotAutoDungeonCommand(ChatHandler* handler, std::string const& stateStr)
+    static bool HandleBotAutoDungeonCommand(ChatHandler* handler, std::string const& stateStr,
+        Optional<ObjectGuid::LowType> botLeaderGuid)
     {
-        Player* player = handler->GetPlayer();
+        Player* player = botLeaderGuid ? sBotMgr->FindBotPlayer(*botLeaderGuid) : handler->GetPlayer();
         if (!player)
         {
-            handler->SendSysMessage("Command only available in-game.");
+            handler->SendSysMessage("Supply an online bot group leader GUID when using the console.");
             return true;
         }
 
@@ -1188,4 +1585,7 @@ public:
 void AddSC_botcmd_commandscript()
 {
     new botcmd_commandscript();
+    new coa_bot_combat_observer();
+    new coa_bot_battleground_observer();
+    new coa_bot_graveyard_observer();
 }

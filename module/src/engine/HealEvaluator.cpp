@@ -5,6 +5,7 @@
  */
 
 #include "engine/HealEvaluator.h"
+#include "BotBattlegroundHumanlike.h"
 #include "Config.h"
 #include "engine/CombatReservations.h"
 #include "engine/DamageTracker.h"
@@ -197,7 +198,8 @@ namespace BotAI
             if (!ShouldConsiderHealing(healer, candidate))
                 return;
 
-            float score = ScoreHealUrgency(healer, candidate);
+            float score = ScoreHealUrgency(healer, candidate)
+                + BotBattlegroundHumanlike::HealPriority(healer, candidate);
             if (score > bestScore)
             {
                 bestScore = score;

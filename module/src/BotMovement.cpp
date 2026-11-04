@@ -1,4 +1,5 @@
 #include "BotMovement.h"
+#include "Timer.h"
 #include "AscensionCollectibleSpellData.h"
 #include "Optional.h"
 #include "GridTerrainData.h"
@@ -240,7 +241,8 @@ namespace
     // dungeon with stacked levels (a corridor at -37 became -52 below it) and the point would be off the mesh.
     thread_local bool g_trustGivenZ = false;
 
-    bool RouteWaypoint(Player* bot, float gx, float gy, float gz, float& ox, float& oy, float& oz)
+    bool RouteWaypoint(Player* bot, float gx, float gy, float gz, float& ox, float& oy, float& oz,
+        float* routeDistance = nullptr)
     {
         Map* map = bot->GetMap();
         if (!map || bot->CanFly())
@@ -280,6 +282,18 @@ namespace
         int pointCount = 0;
         if (dtStatusFailed(query->findStraightPath(startPt, closestEnd, polys, polyCount, points, nullptr, nullptr, &pointCount, MAX_POINTS)) || pointCount < 2)
             return false;
+
+        if (routeDistance)
+        {
+            *routeDistance = 0;
+            for (int i = 1; i < pointCount; ++i)
+            {
+                float dx = points[i * 3] - points[(i - 1) * 3];
+                float dy = points[i * 3 + 1] - points[(i - 1) * 3 + 1];
+                float dz = points[i * 3 + 2] - points[(i - 1) * 3 + 2];
+                *routeDistance += std::sqrt(dx * dx + dy * dy + dz * dz);
+            }
+        }
 
         float walked = 0.0f;
         float lastX = points[0], lastY = points[1], lastZ = points[2];
@@ -343,7 +357,19 @@ namespace
 
         // Token-safe: Issue leg under explicit Navigate MoveMode and carry request generation guard.
         MovementDispatchGuard guard{req.requestGeneration, req.goalId};
-        LocomotionToken token = BotMovement::MoveToInternal(bot, req.owner, tx, ty, tz, /*forceDestination=*/false, MoveMode::Navigate, guard);
+        Map* map = bot->FindMap();
+        bool const preserveGoalHeight = map && map->IsDungeon();
+        auto issuePoint = [&](float px, float py, float pz, bool preserveHeight)
+        {
+            bool const previousTrust = g_trustGivenZ;
+            g_trustGivenZ = previousTrust || preserveHeight;
+            LocomotionToken issued = BotMovement::MoveToInternal(bot, req.owner, px, py, pz, false,
+                MoveMode::Navigate, guard);
+            g_trustGivenZ = previousTrust;
+            return issued;
+        };
+        LocomotionToken token = issuePoint(tx, ty, tz,
+            preserveGoalHeight && tx == req.x && ty == req.y && tz == req.z);
         if (!token.IsValid() && req.recoveryMode == RecoveryMode::None && (tx != req.x || ty != req.y))
         {
             // The leg point is a straight-line guess towards the goal. In a cave or a corridor it lies inside rock, has no path, and the first leg
@@ -352,7 +378,7 @@ namespace
             tx = req.x;
             ty = req.y;
             tz = req.z;
-            token = BotMovement::MoveToInternal(bot, req.owner, tx, ty, tz, /*forceDestination=*/false, MoveMode::Navigate, guard);
+            token = issuePoint(tx, ty, tz, preserveGoalHeight);
         }
         if (!token.IsValid() && req.recoveryMode == RecoveryMode::None)
         {
@@ -670,7 +696,7 @@ namespace BotMovement
         float bx = bot->GetPositionX();
         float by = bot->GetPositionY();
         float bz = bot->GetPositionZ();
-        float distToGoal = Dist2d(bx, by, x, y);
+        float distToGoal = std::hypot(Dist2d(bx, by, x, y), bz - z);
 
         LocomotionShard& shard = LocomotionStateStore::GetShard(bot->GetGUID());
 
@@ -1173,6 +1199,16 @@ namespace BotMovement
         if (IsExternallyControlled(bot))
             return {};
 
+        bool const differentHeight = std::fabs(bot->GetPositionZ() - target->GetPositionZ()) > 5.0f;
+        if (Map* map = bot->FindMap(); map && map->IsDungeon() && bot->IsInMap(target)
+            && (differentHeight || bot->GetDistance(target) > std::max(60.0f, dist + 10.0f)))
+        {
+            LocomotionToken token;
+            Navigate(bot, owner, target->GetGUID().GetRawValue(), target->GetPositionX(), target->GetPositionY(),
+                target->GetPositionZ(), differentHeight ? 3.0f : std::max(3.0f, dist), &token, false);
+            return token;
+        }
+
         std::lock_guard<std::mutex> dispatchLock(LocomotionStateStore::GetDispatchGate(bot->GetGUID()));
         LocomotionShard& shard = LocomotionStateStore::GetShard(bot->GetGUID());
         LocomotionToken token;
@@ -1227,6 +1263,16 @@ namespace BotMovement
 
         if (IsExternallyControlled(bot))
             return {};
+
+        bool const differentHeight = std::fabs(bot->GetPositionZ() - target->GetPositionZ()) > 5.0f;
+        if (Map* map = bot->FindMap(); map && map->IsDungeon() && bot->IsInMap(target)
+            && (differentHeight || bot->GetDistance(target) > std::max(60.0f, maxRange + 10.0f)))
+        {
+            LocomotionToken token;
+            Navigate(bot, owner, target->GetGUID().GetRawValue(), target->GetPositionX(), target->GetPositionY(),
+                target->GetPositionZ(), differentHeight ? 3.0f : std::max(3.0f, maxRange), &token, false);
+            return token;
+        }
 
         std::lock_guard<std::mutex> dispatchLock(LocomotionStateStore::GetDispatchGate(bot->GetGUID()));
         LocomotionShard& shard = LocomotionStateStore::GetShard(bot->GetGUID());
@@ -1489,9 +1535,28 @@ namespace BotMovement
     bool CanAttemptFlyingMount(Player* bot)
     {
         if (!bot || !CanUseFlyingMount(bot->GetMapId(), bot->GetLevel(),
-            LocalLevelScaling::FlightUnlockLevel.load(std::memory_order_relaxed), bot->GetBaseSkillValue(SKILL_RIDING)))
+            uint8(60), bot->GetBaseSkillValue(SKILL_RIDING)))
             return false;
         return SelectMountSpell(bot, true) != 0;
+    }
+
+    float GroundRouteDistance(Player* bot, float x, float y, float z)
+    {
+        if (!bot || !bot->IsInWorld() || !bot->IsAlive())
+            return 0;
+        float wx = 0, wy = 0, wz = 0, distance = 0;
+        RouteWaypoint(bot, x, y, z, wx, wy, wz, &distance);
+        return distance;
+    }
+
+    MountTelemetry GetMountTelemetry(Player const* bot)
+    {
+        if (!bot)
+            return {};
+        LocomotionShard& shard = LocomotionStateStore::GetShard(bot->GetGUID());
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        auto found = shard.mounts.find(bot->GetGUID());
+        return found == shard.mounts.end() ? MountTelemetry{} : found->second.telemetry;
     }
 
     bool RequestMountInternal(Player* bot, MoveOwner owner, float travelDistance, bool wantFlying)
@@ -1551,6 +1616,8 @@ namespace BotMovement
             return false;
         }
 
+        uint32 castTime = sSpellMgr->GetSpellInfo(spellId)->CalcCastTime(bot);
+
         // Step 3: Valid mount spell is resolved -- stop active movement under this owner so cast succeeds.
         ForceStopOwnerInternal(bot, owner);
         if (bot->isMoving())
@@ -1566,11 +1633,19 @@ namespace BotMovement
             mRec.mountOwner = owner;
             mRec.mountGeneration++;
             mRec.castingGeneration = mRec.mountGeneration;
+            ++mRec.telemetry.attempts;
+            mRec.telemetry.attemptAt = getMSTime();
+            mRec.telemetry.spell = spellId;
+            mRec.telemetry.castTime = castTime;
             _stats.mountAttempts.fetch_add(1, std::memory_order_relaxed);
         }
 
         // Step 5: OUTSIDE shard lock: Cast Spell
         SpellCastResult result = bot->CastSpell(bot, spellId, false);
+        {
+            std::lock_guard<std::mutex> lock(shard.mutex);
+            shard.mounts[bot->GetGUID()].telemetry.result = uint32(result);
+        }
         if (result == SPELL_CAST_OK)
         {
             return true;
@@ -1737,6 +1812,8 @@ namespace BotMovement
                 {
                     mRec.state = bot->CanFly() ? MountState::MountedFlying : MountState::MountedGround;
                     _stats.mountSuccesses.fetch_add(1, std::memory_order_relaxed);
+                    ++mRec.telemetry.successes;
+                    mRec.telemetry.successAt = getMSTime();
                 }
                 else
                 {

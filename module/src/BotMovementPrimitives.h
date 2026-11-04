@@ -434,8 +434,14 @@ struct BotLocomotionRecord
     uint32 lastUpdateMs = 0;
 };
 
+struct MountTelemetry
+{
+    uint32 attempts = 0, successes = 0, attemptAt = 0, successAt = 0, spell = 0, castTime = 0, result = 0;
+};
+
 struct BotMountRecord
 {
+    MountTelemetry telemetry;
     MountState state = MountState::Unmounted;
     uint64 mountGeneration = 0;
     uint64 castingGeneration = 0;

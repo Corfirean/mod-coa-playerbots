@@ -237,14 +237,14 @@ void JoinBotToQueue(Player* bot, BattlegroundTypeId bgTypeId, BattlegroundQueueT
 // Finds an already-online, idle bot of the given faction and queues it; if none exists,
 // creates a new one of an appropriate race and defers the actual queue-join until it logs in.
 void QueueBotForSide(TeamId team, BattlegroundTypeId bgTypeId, BattlegroundQueueTypeId bgQueueTypeId,
-    PvPDifficultyEntry const* bracketEntry)
+    PvPDifficultyEntry const* bracketEntry, bool anyTeam = false)
 {
     uint8 const minLvl = bracketEntry ? bracketEntry->minLevel : 0;
     uint8 const maxLvl = bracketEntry ? bracketEntry->maxLevel : 80;
 
     for (Player* bot : sBotMgr->GetOnlineBots())
     {
-        if (bot->GetTeamId() != team || !bot->IsAlive())
+        if ((!anyTeam && bot->GetTeamId() != team) || !bot->IsAlive())
             continue;
         if (bot->InBattleground() || bot->InBattlegroundQueue())
             continue;
@@ -291,6 +291,15 @@ void TopOffQueue(BattlegroundTypeId bgTypeId, BattlegroundQueueTypeId bgQueueTyp
 
     BattlegroundQueue& bgQueue = sBattlegroundMgr->GetBattlegroundQueue(bgQueueTypeId);
     BattlegroundBracketId bracketId = bracketEntry->GetBracketId();
+    uint32 mixedCount = bgQueue.GetPlayersCountInGroupsQueue(bracketId, BG_QUEUE_CFBG);
+    if (mixedCount)
+    {
+        uint32 needed = mixedCount < target * 2 ? target * 2 - mixedCount : 0;
+        for (uint32 i = 0; i < needed; ++i)
+            QueueBotForSide(i % 2 ? TEAM_HORDE : TEAM_ALLIANCE,
+                bgTypeId, bgQueueTypeId, bracketEntry, true);
+        return;
+    }
     uint32 allianceCount = bgQueue.GetPlayersCountInGroupsQueue(bracketId, BG_QUEUE_NORMAL_ALLIANCE);
     uint32 hordeCount = bgQueue.GetPlayersCountInGroupsQueue(bracketId, BG_QUEUE_NORMAL_HORDE);
 
@@ -553,6 +562,15 @@ bool JoinBotToBattlegroundQueue(Player* bot, uint32 bgTypeId_, ChatHandler* hand
     }
 
     BattlegroundQueue& bgQueue = sBattlegroundMgr->GetBattlegroundQueue(bgQueueTypeId);
+    GroupQueueInfo existingInfo;
+    if (bot->InBattlegroundQueueForBattlegroundQueueType(bgQueueTypeId)
+        || bgQueue.GetPlayerGroupInfoData(bot->GetGUID(), &existingInfo))
+    {
+        if (handler)
+            handler->PSendSysMessage("BotMgr: bot '{}' is already queued for battleground type {}.",
+                bot->GetName(), bgTypeId_);
+        return true;
+    }
     GroupQueueInfo* ginfo = bgQueue.AddGroup(bot, nullptr, bgTypeId, bracketEntry, 0, false, false, 0, 0);
     if (!ginfo)
         return false;

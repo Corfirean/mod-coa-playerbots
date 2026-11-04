@@ -24,6 +24,7 @@
 #include "Group.h"
 #include "LFGMgr.h"
 #include "Log.h"
+#include "MotionMaster.h"
 #include "Player.h"
 #include "PlayerScript.h"
 #include "ScriptMgr.h"
@@ -354,8 +355,25 @@ struct LfgTeleportRetry
 };
 std::unordered_map<ObjectGuid::LowType, LfgTeleportRetry> lfgTeleportRetry;
 
+void PrepareBotForLfgTeleport(Player* bot)
+{
+    if (bot->IsMounted())
+        bot->Dismount();
+    if (bot->IsFalling() || bot->Unit::IsFalling() || bot->HasUnitState(UNIT_STATE_JUMPING))
+    {
+        bot->GetMotionMaster()->Clear();
+        bot->StopMoving();
+        bot->ClearUnitState(UNIT_STATE_JUMPING);
+        bot->RemoveUnitMovementFlag(MOVEMENTFLAG_FALLING | MOVEMENTFLAG_FALLING_FAR);
+        bot->SetFallInformation(0, bot->GetPositionZ());
+    }
+}
+
 void RetryLfgTeleport(Player* bot, Group* grp)
 {
+    if (BotAI::IsDungeonRepairActive(bot))
+        return;
+
     constexpr uint8 MAX_TRIES = 12;
     constexpr uint32 RETRY_MS = 4000;
     constexpr uint32 WINDOW_MS = 60000; // after this the group is no longer "just formed": a bot that left on its own is left alone
@@ -381,16 +399,11 @@ void RetryLfgTeleport(Player* bot, Group* grp)
     retry.nextAtMs = now + RETRY_MS;
     ++retry.tries;
 
+    PrepareBotForLfgTeleport(bot);
     LOG_INFO("module.coa-playerbots.lfgfill",
         "BotLfgFill: bot '{}' is in an LFG group for dungeon {} (map {}) but on map {}; teleport retry {} (alive {}, combat {}, falling {}, flying {}, mounted {}).",
         bot->GetName(), dungeon->id, dungeon->map, bot->GetMapId(), uint32(retry.tries), bot->IsAlive(), bot->IsInCombat(), bot->IsFalling(),
         bot->IsFlying(), bot->IsMounted());
-    if (bot->IsMounted())
-        bot->Dismount();
-    // A bot has no client to report that it landed, so a "falling" flag left over from a flight or a knock-back stays up for good, and LFGMgr
-    // refuses to teleport a falling player (LFG_TELEPORTERROR_FALLING). The bot is about to leave this spot anyway.
-    if (bot->IsFalling())
-        bot->RemoveUnitMovementFlag(MOVEMENTFLAG_FALLING | MOVEMENTFLAG_FALLING_FAR);
     sLFGMgr->TeleportPlayer(bot, false);
 }
 
@@ -516,13 +529,6 @@ public:
         if (!firstDungeon || firstDungeon->TypeID == lfg::LFG_TYPE_RAID)
             return true; // Raids out of scope
 
-        lfg::LfgQueuePolicy policy;
-        sScriptMgr->OnResolveLfgQueuePolicy(player->GetGUID(), policy);
-
-        // Strict intent gating: only BOT_FILL triggers bot spawning!
-        if (policy.compositionMode != lfg::LfgCompositionMode::BOT_FILL)
-            return true;
-
         LOG_INFO("module.coa-playerbots.lfgfill", "BotLfgFill: '{}' queues (roles {}, {} dungeon(s), group {}), filling with bots.",
             player->GetName(), uint32(roles), dungeons.size(), player->GetGroup() ? player->GetGroup()->GetMembersCount() : 1u);
 
@@ -624,37 +630,12 @@ public:
     }
 };
 
-class coa_lfg_fill_globalscript : public GlobalScript
-{
-public:
-    coa_lfg_fill_globalscript() : GlobalScript("coa_lfg_fill_globalscript") { }
-
-    bool HasLfgAutoFillProvider() const override
-    {
-        return sBotMgr->BotsEnabled() && sConfigMgr->GetOption<bool>("CoaBots.LfgFill.Enable", true);
-    }
-
-    // A filler bot must queue for a real five-player match with the person it was called for. The queue policy comes from each character's
-    // saved dungeon-finder mode, and almost every bot holds the old default (matchmaking), which scaling turns into "current party": the
-    // filler then formed a one-player proposal of its own, accepted it and walked into a dungeon alone while the player kept waiting.
-    void OnResolveLfgQueuePolicy(ObjectGuid const& guid, lfg::LfgQueuePolicy& policy) override
-    {
-        if (!filling || guid.IsGroup())
-            return;
-        policy.compositionMode = lfg::LfgCompositionMode::BOT_FILL;
-        policy.bypassMatchmaking = false;
-        policy.requireStandardRoles = true;
-        policy.minPlayers = 5;
-        policy.targetPlayers = 5;
-    }
-};
 }
 
 void AddSC_coa_bot_lfg_fill_script()
 {
     new coa_lfg_fill_playerscript();
     new coa_lfg_fill_worldscript();
-    new coa_lfg_fill_globalscript();
 }
 
 namespace BotLfgFill

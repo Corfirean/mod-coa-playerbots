@@ -15,6 +15,7 @@
 
 class ChatHandler;
 class Player;
+class Unit;
 struct ItemTemplate;
 struct Loot;
 
@@ -52,6 +53,7 @@ enum class BotManualCommand
 
 namespace BotAI
 {
+    bool IsCombatTargetIgnored(Player* bot, Unit* target);
     // One tick of role-aware AI for a single bot. Dps/Tank: acquires a target (its own
     // combat victim, its group leader's if the leader is fighting, or whichever attacker
     // is currently hitting the bot if neither -- see the attacker-retaliation fallback in
@@ -66,6 +68,7 @@ namespace BotAI
     // instead of corpse-running while in a battleground) -- see BotAI.cpp's
     // UpdateDeathHandling for the full behavior.
     void Update(Player* bot, uint32 diff);
+    void PrepareBattleground(Player* bot, uint32 diff);
 
     // Loads the static loot classification bot gathering needs (which gameobject loot templates are
     // quest-only). Called once from the module's OnStartup, after the world's loot store is loaded.
@@ -121,6 +124,11 @@ namespace BotAI
 
     // Returns the bot's effective role (manual override if set, else auto-detected).
     BotRole GetRole(ObjectGuid botGuid);
+    uint32 GetBattlegroundSeed(Player* bot);
+    bool IsDungeonRepairActive(Player* bot);
+    void NoteNexusDeath(Player* bot);
+    uint32 GetNexusWipes(Player* bot);
+    bool IsNexusRecoveryPending(Player* bot);
 
     // Evaluates and scores an item for a bot based on role and class stat affinity.
     float ScoreItemForBot(Player* bot, ItemTemplate const* proto, BotRole role);

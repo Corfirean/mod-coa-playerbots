@@ -237,6 +237,9 @@ namespace BotProgression
             uint32 learnedThisPass = 0;
             for (Trainer::Spell const& spell : trainer->GetSpells())
             {
+                if (!SpellMgr::IsSpellValid(sSpellMgr->GetSpellInfo(spell.SpellId)))
+                    continue;
+
                 if (!trainer->CanTeachSpell(bot, &spell))
                     continue;
 

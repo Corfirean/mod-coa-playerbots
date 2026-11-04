@@ -96,6 +96,8 @@ namespace BotMovement
 
     // Mount state machine queries
     MountState GetMountState(Player const* bot);
+    MountTelemetry GetMountTelemetry(Player const* bot);
+    float GroundRouteDistance(Player* bot, float x, float y, float z);
     uint32 GetPendingMountSpell(Player const* bot);
 
     // Production mount spell selector: resolves racial, flying, learned, or wrapper mounts.

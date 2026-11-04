@@ -33,6 +33,9 @@ public:
     // Returns true if bot reacted to boss cleave / point-blank AoE (live, or -- via
     // BotBossKnowledge -- a known upcoming HP-triggered one) and repositioned
     static bool TryAvoidBossTelegraphedAttacks(Player* bot, Unit* target);
+    static bool TryHandleNexusMechanics(Player* bot);
+    static bool HasActiveNexusSurgeCast(Player* bot);
+    static bool IsOutsideActiveNexusSurgeAreas(Player* bot);
 };
 
 #endif

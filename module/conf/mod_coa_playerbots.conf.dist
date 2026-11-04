@@ -492,18 +492,18 @@ CoaBots.RestrictExpansionZones = 2
 #        Description: Per-encounter enable flags for all 13 encounter types.
 #        Default:     1
 #
-#    BotAI.DynamicEncounters.MaxGlobalActive / MaxActivePerMap / MaxActiveNearPlayer
+#    BotAI.DynamicEncounters.MaxGlobalActive / MaxMapActive / MaxPerPlayerActive
 #        Description: Global, per-map, and per-real-player active encounter caps.
 #        Default:     12 / 4 / 1
 #
-#    BotAI.DynamicEncounters.ThinkIntervalMs / RareScanIntervalMs
+#    BotAI.DynamicEncounters.ThinkIntervalMs / RareHunter.ScanIntervalMs
 #        Description: Staggered evaluation cadence for the director and rare creature scans.
 #        Default:     5000 / 20000
 #
-#    BotAI.DynamicEncounters.PlayerCooldownSec / PlayerHostileCooldownSec / BotCooldownSec
+#    BotAI.DynamicEncounters.PersonalCooldownSec / BotCooldownSec
 #        Description: Cooldowns (seconds) preventing a real player or bot from being repeatedly
 #                     selected for encounters.
-#        Default:     900 / 1500 / 600
+#        Default:     900 / 600
 #
 #    BotAI.DynamicEncounters.Narrator.Enable / PlayerCooldownSec / BotCooldownSec
 #        Description: Optional atmospheric messages and contextual bot lines (/say, /yell, /emote).
@@ -513,7 +513,7 @@ CoaBots.RestrictExpansionZones = 2
 
 BotAI.DynamicEncounters.Enable = 1
 BotAI.DynamicEncounters.ThinkIntervalMs = 5000
-BotAI.DynamicEncounters.RareScanIntervalMs = 20000
+BotAI.DynamicEncounters.RareHunter.ScanIntervalMs = 20000
 
 BotAI.DynamicEncounters.AssassinContract.Enable = 1
 BotAI.DynamicEncounters.TheWatcher.Enable = 1
@@ -530,20 +530,18 @@ BotAI.DynamicEncounters.RareHunter.Enable = 1
 BotAI.DynamicEncounters.MysteryEncounter.Enable = 1
 
 BotAI.DynamicEncounters.MaxGlobalActive = 12
-BotAI.DynamicEncounters.MaxActivePerMap = 4
-BotAI.DynamicEncounters.MaxActiveNearPlayer = 1
+BotAI.DynamicEncounters.MaxMapActive = 4
+BotAI.DynamicEncounters.MaxPerPlayerActive = 1
 
-BotAI.DynamicEncounters.PlayerCooldownSec = 900
-BotAI.DynamicEncounters.PlayerHostileCooldownSec = 1500
+BotAI.DynamicEncounters.PersonalCooldownSec = 900
 BotAI.DynamicEncounters.BotCooldownSec = 600
 BotAI.DynamicEncounters.TypeCooldownSec = 300
 
-BotAI.DynamicEncounters.MaxLevelDiffHostile = 4
-BotAI.DynamicEncounters.MaxLevelDiffAmbient = 8
-BotAI.DynamicEncounters.MaxPlayerPartySizeForSoloHostile = 2
+BotAI.DynamicEncounters.MaxLevelDiff = 4
+BotAI.DynamicEncounters.AssassinContract.MaxPlayerPartySize = 2
 BotAI.DynamicEncounters.SearchRadiusYards = 220
 BotAI.DynamicEncounters.MaxChaseDistanceYards = 280
-BotAI.DynamicEncounters.MinDistanceFromCapitalYards = 180
+BotAI.DynamicEncounters.MinCityDistanceYards = 180
 
 BotAI.DynamicEncounters.PrepareTimeoutSec = 90
 BotAI.DynamicEncounters.ActiveTimeoutSec = 180
@@ -552,26 +550,38 @@ BotAI.DynamicEncounters.ResolveTimeoutSec = 20
 BotAI.DynamicEncounters.Narrator.Enable = 1
 BotAI.DynamicEncounters.Narrator.PlayerCooldownSec = 120
 BotAI.DynamicEncounters.Narrator.BotCooldownSec = 45
-BotAI.DynamicEncounters.Narrator.MaxRangeYards = 45
+BotAI.DynamicEncounters.Narrator.MaxDistanceYards = 45
 
-BotAI.DynamicEncounters.Bounty.KillThreshold = 3
-BotAI.DynamicEncounters.Bounty.WindowSec = 1200
-BotAI.DynamicEncounters.Bounty.CooldownSec = 1800
+BotAI.DynamicEncounters.BountyHunter.CooldownSec = 1800
 
-BotAI.DynamicEncounters.Nemesis.MemoryTtlSec = 3600
-BotAI.DynamicEncounters.Nemesis.MaxTrackedPairs = 256
-BotAI.DynamicEncounters.Nemesis.MinKillsForTrigger = 1
+BotAI.DynamicEncounters.Nemesis.TtlSec = 3600
+BotAI.DynamicEncounters.Nemesis.MinGrudgeScore = 1
 
 BotAI.DynamicEncounters.Caravan.MinMembers = 2
 BotAI.DynamicEncounters.Caravan.MaxMembers = 5
-BotAI.DynamicEncounters.Skirmish.MinPerSide = 2
-BotAI.DynamicEncounters.Skirmish.MaxPerSide = 4
-BotAI.DynamicEncounters.RivalParty.MinMembers = 3
-BotAI.DynamicEncounters.RivalParty.MaxMembers = 5
+BotAI.DynamicEncounters.FactionSkirmish.MinPerSide = 2
+BotAI.DynamicEncounters.FactionSkirmish.MaxPerSide = 4
+BotAI.DynamicEncounters.RivalAdventuringParty.MinMembers = 3
+BotAI.DynamicEncounters.RivalAdventuringParty.MaxMembers = 5
 BotAI.DynamicEncounters.RareHunter.MaxBots = 3
 
-BotAI.DynamicEncounters.Mystery.ChancePermil = 15
-BotAI.DynamicEncounters.Mystery.MorphDisplayId = 0
-BotAI.DynamicEncounters.Mystery.RuneGameObjectEntry = 0
-BotAI.DynamicEncounters.Mystery.SpellVisualId = 0
+BotAI.DynamicEncounters.MysteryEncounter.ChancePermil = 15
+BotAI.DynamicEncounters.MysteryEncounter.MorphDisplayId = 0
+BotAI.DynamicEncounters.MysteryEncounter.RuneGameObjectEntry = 0
+BotAI.DynamicEncounters.MysteryEncounter.SpellVisualId = 0
 
+BotAI.DynamicEncounters.Caravan.TimeoutSec = 240
+BotAI.DynamicEncounters.MysteryEncounter.CooldownSec = 3600
+BotAI.DynamicEncounters.BountyHunter.KillScore = 35
+BotAI.DynamicEncounters.BountyHunter.Threshold = 100
+BotAI.DynamicEncounters.BountyHunter.DecayPerMinute = 2
+BotAI.DynamicEncounters.Nemesis.DecayIntervalSec = 900
+CoaBots.Economy.MaxAuctionTripYards = 6000
+CoaBots.Economy.BagsFullFreeSlots = 3
+CoaBots.Economy.PotionTarget = 5
+CoaBots.AutoDungeon.AllowNoHealer = 0
+CoaBots.BattlegroundAI.Log = 0
+CoaBots.BattlegroundAI.Humanlike.Enable = 1
+CoaBots.BattlegroundAI.Humanlike.Seed = 0
+CoaBots.ExcludedBotRaces = ""
+CoaBots.Training.TankbusterSpellId = 686

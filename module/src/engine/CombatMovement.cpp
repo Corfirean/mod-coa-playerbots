@@ -23,6 +23,17 @@ namespace BotAI
         if (!requiresStationary)
             return true; // instant / mobile spell -- no movement interaction needed
 
+        MoveOwner owner = BotMovement::CurrentOwner(bot);
+        MoveMode mode = BotMovement::CurrentMode(bot);
+        if (owner == MoveOwner::Combat && mode == MoveMode::Navigate)
+            return false;
+
+        if (mode == MoveMode::Follow && (owner == MoveOwner::AutoDungeon || owner == MoveOwner::Travel))
+        {
+            BotMovement::ForceStopOwner(bot, owner);
+            return !bot->isMoving();
+        }
+
         if (!bot->isMoving())
             return true; // already stationary
 

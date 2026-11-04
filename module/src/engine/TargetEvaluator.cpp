@@ -7,10 +7,14 @@
 #include "engine/TargetEvaluator.h"
 #include "engine/SpellPredicates.h"
 #include "BotAI.h"
+#include "BotDungeonEncounters.h"
+#include "BotMgr.h"
+#include "Creature.h"
 #include "Group.h"
 #include "ObjectAccessor.h"
 #include "Player.h"
 #include "Timer.h"
+#include <algorithm>
 #include <limits>
 #include <unordered_map>
 #include <vector>
@@ -135,6 +139,12 @@ namespace BotAI
         // Distance penalty -- a closer, merely-ordinary target usually beats a marginally better
         // one across the room.
         score -= bot->GetDistance(candidate) * 2.0f;
+
+        if (Creature* creature = candidate->ToCreature(); creature && creature->GetEntry() == 26793
+            && bot->GetMapId() == 576 && group
+            && sBotMgr->IsAutoDungeonModeEnabled(group->GetLeaderGUID())
+            && !BotDungeonEncounters::IsEncounterCompleted(bot->FindMap(), 26794))
+            score = std::min(score, 1.0f);
 
         return score;
     }

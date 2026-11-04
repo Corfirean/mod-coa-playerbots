@@ -1054,7 +1054,7 @@ void Command(ChatHandler* h, std::string const& args)
         auto effects = [&](char const* kind, std::vector<uint32>& target)
         {
             std::string text = sConfigMgr->GetOption<std::string>(std::string("CoaBots.Training.") + kind
-                + "." + std::to_string(ptr->members.front().spec), "");
+                + "." + std::to_string(ptr->members.front().spec), "", false);
             std::replace(text.begin(), text.end(), ',', ' ');
             std::istringstream ids(text); uint32 id;
             while (ids >> id) target.push_back(id);
@@ -1081,7 +1081,8 @@ void RecordDamage(Unit* attacker, Unit* victim, uint32 amount)
     if (!probeStats.empty())
     {
         uint32 const hit = std::min(amount, victim->GetHealth());
-        if (auto dealer = probeStats.find(principal); dealer != probeStats.end() && victim->GetTypeId() == TYPEID_UNIT) dealer->second.damage += hit;
+        if (auto dealer = probeStats.find(principal); dealer != probeStats.end() && victim->IsCreature())
+            dealer->second.damage += hit;
         if (auto taker = probeStats.find(victim->GetGUID()); taker != probeStats.end()) taker->second.taken += hit;
     }
     if (!s || !s->running || Lookup(principal) != s) return;
@@ -1140,7 +1141,7 @@ void RecordSpellDamage(Unit* attacker, Unit* target, uint32 spell, uint32 amount
     std::lock_guard lock(mutex);
     Session* s = Lookup(target->GetGUID());
     ObjectGuid principal = Principal(attacker);
-    if (!probeStats.empty() && target->GetTypeId() == TYPEID_UNIT)
+    if (!probeStats.empty() && target->IsCreature())
         if (auto dealer = probeStats.find(principal); dealer != probeStats.end())
         {
             SpellTally& t = dealer->second.spells[spell];

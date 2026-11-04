@@ -832,7 +832,7 @@ std::vector<Player*> BotMgr::GetOnlineBots() const
 void BotMgr::TryFollowLeaderAcrossMaps(WorldSession* session)
 {
     Player* bot = session->GetPlayer();
-    if (!bot || CoaTraining::Owns(bot->GetGUID()) || !bot->IsInWorld())
+    if (!bot || CoaTraining::Owns(bot->GetGUID()) || !bot->IsInWorld() || BotAI::IsDungeonRepairActive(bot))
         return;
 
     // Already mid-teleport (this tick's own queue below, or something else entirely) --

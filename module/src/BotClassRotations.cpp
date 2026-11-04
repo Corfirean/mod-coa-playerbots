@@ -965,7 +965,6 @@ uint32 SelectWitchDoctorHealRotationSpell(Player* bot, Player* healTarget, uint3
     return 0;
 }
 
-
 uint32 SelectWitchDoctorRotationSpell(Player* bot, Unit* target, uint32 /*activeSpec*/)
 {
     // 1. Group Heal Priority: if any group member (or the bot itself) needs healing,
@@ -1545,6 +1544,12 @@ void HandleSpellCastFailure(Player* bot, Unit* target, uint32 spellId, SpellCast
     }
 
     failureCooldowns[bot->GetGUID()][spellId] = getMSTime() + RANGE_FAILURE_COOLDOWN_MS;
+
+    if ((result == SPELL_FAILED_OUT_OF_RANGE || result == SPELL_FAILED_LINE_OF_SIGHT)
+        && (BotMovement::CurrentOwner(bot) == MoveOwner::AutoDungeon
+            || (BotMovement::CurrentOwner(bot) == MoveOwner::Combat
+                && BotMovement::CurrentMode(bot) == MoveMode::Navigate)))
+        return;
 
     if (result == SPELL_FAILED_TOO_CLOSE)
     {
