@@ -26,12 +26,16 @@
  */
 
 #include "BotSpawnRandom.h"
+#include "BotLevelBracketPolicy.h"
 #include "BotGear.h"
+#include "BotPerformance.h"
 #include "AccountMgr.h"
 #include "BotAI.h"
 #include "BotMgr.h"
 #include "BotNameData.h"
 #include "engine/BotDebugLog.h"
+#include "engine/BotRuleset.h"
+#include "SpellMgr.h"
 #include "BotProgression.h"
 #include "BotTaxi.h"
 #include "BotTalentBuilds.h"
@@ -46,6 +50,10 @@
 #include "Player.h"
 #include "ScriptMgr.h"
 #include "World.h"
+#include "AscensionFreepick.h"
+#include "AscensionMysticEnchant.h"
+#include "AscensionWildcard.h"
+#include "AscensionWarcraftReborn.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -60,11 +68,553 @@
 
 namespace BotSpawn
 {
+bool IsValidBuildUuid(std::string const& id)
+{
+    if (id.size() != 36)
+        return false;
+    for (std::size_t i = 0; i < 36; ++i)
+    {
+        char const c = id[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23)
+        {
+            if (c != '-')
+                return false;
+        }
+        else
+        {
+            bool const hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex)
+                return false;
+        }
+    }
+    return true;
+}
+
+bool ValidateCustomSpawnParams(uint32 count, uint8 level, uint8 forcedClassId, uint32 forcedSpec,
+    std::string const& requestedArchetype, std::string& errorOut)
+{
+    uint32 const maxCount = sConfigMgr->GetOption<uint32>("CoaBots.RandomSpawn.MaxCount", 1000) * 2;
+    if (count == 0 || count > maxCount)
+    {
+        errorOut = Acore::StringFormat("invalid count {} (must be 1..{})", count, maxCount);
+        return false;
+    }
+
+    uint8 const serverMaxLevel = uint8(sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL));
+    if (level == 0 || level > serverMaxLevel)
+    {
+        errorOut = Acore::StringFormat("invalid level {} (must be 1..{})", uint32(level), uint32(serverMaxLevel));
+        return false;
+    }
+
+    BotAI::BotRuleset const ruleset = BotAI::GetServerRuleset();
+
+    if (ruleset == BotAI::BotRuleset::Wildcard)
+    {
+        if (forcedClassId != 0 && forcedClassId != 10)
+        {
+            errorOut = Acore::StringFormat("class {} is not valid on Wildcard realm (only class 0 or 10 allowed)", uint32(forcedClassId));
+            return false;
+        }
+        if (forcedSpec > 5)
+        {
+            errorOut = Acore::StringFormat("spec {} is not valid on Wildcard realm (must be 0..5)", forcedSpec);
+            return false;
+        }
+        if (!requestedArchetype.empty())
+        {
+            if (!IsValidBuildUuid(requestedArchetype))
+            {
+                errorOut = Acore::StringFormat("malformed archetype UUID '{}'", requestedArchetype);
+                return false;
+            }
+            CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_COA_BUILD_CREATOR_BY_ID);
+            stmt->SetData(0, requestedArchetype);
+            PreparedQueryResult checkRes = CharacterDatabase.Query(stmt);
+            if (!checkRes)
+            {
+                errorOut = Acore::StringFormat("archetype UUID '{}' not found in coa_build_creator", requestedArchetype);
+                return false;
+            }
+        }
+    }
+    else if (ruleset == BotAI::BotRuleset::Reborn)
+    {
+        if (!requestedArchetype.empty())
+        {
+            errorOut = "Wildcard archetype UUID is not valid on Warcraft Reborn realm";
+            return false;
+        }
+        if (forcedClassId != 0 && ((forcedClassId < 1 || forcedClassId > 11) || forcedClassId == 10))
+        {
+            errorOut = Acore::StringFormat("class {} is not valid on Warcraft Reborn realm (only stock classes 1..9, 11 allowed)", uint32(forcedClassId));
+            return false;
+        }
+        if (forcedSpec != 0)
+        {
+            if (forcedClassId == 0)
+            {
+                if (forcedSpec > 4)
+                {
+                    errorOut = Acore::StringFormat("spec {} is not valid on Warcraft Reborn realm (must be 1..4)", forcedSpec);
+                    return false;
+                }
+            }
+            else
+            {
+                uint32 const maxSpecs = (forcedClassId == CLASS_SHAMAN || forcedClassId == CLASS_WARLOCK || forcedClassId == CLASS_DRUID) ? 4 : 3;
+                if (forcedSpec > maxSpecs)
+                {
+                    errorOut = Acore::StringFormat("spec {} is not valid for class {} on Warcraft Reborn realm (must be 1..{})", forcedSpec, uint32(forcedClassId), maxSpecs);
+                    return false;
+                }
+            }
+        }
+    }
+    else
+    {
+        if (!requestedArchetype.empty())
+        {
+            errorOut = "Wildcard archetype UUID is not valid on Conquest of Azeroth realm";
+            return false;
+        }
+        if (forcedClassId != 0 && (forcedClassId < 12 || forcedClassId > 32))
+        {
+            errorOut = Acore::StringFormat("class {} is not valid on Conquest of Azeroth realm (only custom classes 12..32 allowed)", uint32(forcedClassId));
+            return false;
+        }
+        if (forcedSpec != 0 && forcedClassId != 0)
+        {
+            auto const specs = BotAI::GetAllSpecs(forcedClassId);
+            bool found = false;
+            for (auto const& s : specs)
+            {
+                if (s.specId == forcedSpec)
+                {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found)
+            {
+                errorOut = Acore::StringFormat("spec {} does not belong to class {} on Conquest of Azeroth realm", forcedSpec, uint32(forcedClassId));
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+void ApplyWildcardBotSetup(Player* bot, uint8 level, std::string const& requestedBuildId)
+{
+    if (!bot)
+        return;
+
+    // 1. Ensure character game mode flag 64 (Wildcard) is set and Mystic Enchants are cleared
+    CharacterDatabase.DirectExecute(
+        "REPLACE INTO coa_character_gamemode (guid, gameMode) VALUES ({}, 64)",
+        bot->GetGUID().GetCounter());
+    AscensionMysticEnchant::ClearActivePreset(bot);
+
+    bot->LearnDefaultSkills();
+
+    // 2. Determine active specialization (1..5 in bot settings, 0..4 in Wildcard)
+    uint32 specId = bot->GetPlayerSetting("core.ascension_active_spec", 0).value;
+    if (!specId || specId > 5)
+    {
+        specId = (bot->GetGUID().GetCounter() % 5) + 1;
+        bot->UpdatePlayerSetting("core.ascension_active_spec", 0, specId);
+        CharacterDatabase.DirectExecute(
+            "REPLACE INTO character_settings (guid, source, data) VALUES ({}, 'core.ascension_active_spec', '{} ')",
+            bot->GetGUID().GetCounter(), specId);
+    }
+    uint32 specIndex = specId - 1;
+    bot->UpdatePlayerSetting("core.wildcard.spec", 0, specIndex);
+
+    // 3. Map spec to target role mask:
+    // spec 1 -> Tank (2), spec 2 -> Healer (4), spec 3/4/5 -> DPS (8)
+    uint32 roleMask = (specId == 1) ? 2 : (specId == 2) ? 4 : 8;
+
+    // 4. Query coa_build_creator for single coherent build matching the requested role
+    uint32 chosenEntry = 0;
+    std::string chosenId;
+    std::string chosenName;
+    uint32 chosenRoles = roleMask;
+    uint32 chosenPrimaryStat = (specId == 1) ? 0 : (specId == 2) ? 4 : (specId == 4) ? 3 : 1;
+
+    if (!requestedBuildId.empty())
+    {
+        if (!IsValidBuildUuid(requestedBuildId))
+        {
+            LOG_ERROR("module.coa-playerbots", "BotMgr: rejected malformed archetype UUID '{}' for bot '{}' (guid {})!",
+                requestedBuildId, bot->GetName(), bot->GetGUID().GetCounter());
+            return;
+        }
+        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_COA_BUILD_CREATOR_BY_ID);
+        stmt->SetData(0, requestedBuildId);
+        PreparedQueryResult buildRes = CharacterDatabase.Query(stmt);
+        if (buildRes)
+        {
+            Field* fields = buildRes->Fetch();
+            chosenEntry = fields[0].Get<uint32>();
+            chosenId = fields[1].Get<std::string>();
+            chosenName = fields[2].Get<std::string>();
+            chosenRoles = fields[3].Get<uint8>();
+            chosenPrimaryStat = fields[4].Get<uint8>();
+        }
+        else
+        {
+            LOG_ERROR("module.coa-playerbots", "BotMgr: requested archetype '{}' not found in coa_build_creator for bot '{}' (guid {})!",
+                requestedBuildId, bot->GetName(), bot->GetGUID().GetCounter());
+            return;
+        }
+    }
+
+    if (!chosenEntry)
+    {
+        QueryResult activeRes = CharacterDatabase.Query(
+            "SELECT b.entry, b.id, b.name, b.roles, b.primary_stat FROM coa_build_creator_active a "
+            "JOIN coa_build_creator b ON b.id = a.build_id "
+            "WHERE a.guid = {} AND a.spec = {} LIMIT 1",
+            bot->GetGUID().GetCounter(), specIndex);
+        if (activeRes)
+        {
+            Field* fields = activeRes->Fetch();
+            chosenEntry = fields[0].Get<uint32>();
+            chosenId = fields[1].Get<std::string>();
+            chosenName = fields[2].Get<std::string>();
+            chosenRoles = fields[3].Get<uint8>();
+            chosenPrimaryStat = fields[4].Get<uint8>();
+        }
+    }
+
+    if (!chosenEntry)
+    {
+        QueryResult countRes = CharacterDatabase.Query(
+            "SELECT COUNT(*) FROM coa_build_creator WHERE (roles & {}) != 0 AND needs_repairs = 0 AND owner_account = 0",
+            roleMask);
+        uint32 totalMatches = (countRes) ? (*countRes)[0].Get<uint32>() : 0;
+
+        if (totalMatches > 0)
+        {
+            uint32 offset = bot->GetGUID().GetCounter() % totalMatches;
+            QueryResult buildRes = CharacterDatabase.Query(
+                "SELECT entry, id, name, roles, primary_stat FROM coa_build_creator "
+                "WHERE (roles & {}) != 0 AND needs_repairs = 0 AND owner_account = 0 "
+                "ORDER BY entry ASC LIMIT {}, 1",
+                roleMask, offset);
+
+            if (buildRes)
+            {
+                Field* fields = buildRes->Fetch();
+                chosenEntry = fields[0].Get<uint32>();
+                chosenId = fields[1].Get<std::string>();
+                chosenName = fields[2].Get<std::string>();
+                chosenRoles = fields[3].Get<uint32>();
+                chosenPrimaryStat = fields[4].Get<uint32>();
+            }
+        }
+    }
+
+    if (!chosenEntry)
+    {
+        QueryResult anyBuildRes = CharacterDatabase.Query(
+            "SELECT entry, id, name, roles, primary_stat FROM coa_build_creator "
+            "WHERE (roles & {}) != 0 ORDER BY entry ASC LIMIT 1",
+            roleMask);
+        if (anyBuildRes)
+        {
+            Field* fields = anyBuildRes->Fetch();
+            chosenEntry = fields[0].Get<uint32>();
+            chosenId = fields[1].Get<std::string>();
+            chosenName = fields[2].Get<std::string>();
+            chosenRoles = fields[3].Get<uint8>();
+            chosenPrimaryStat = fields[4].Get<uint8>();
+        }
+    }
+
+    if (chosenEntry && !chosenId.empty())
+    {
+        std::vector<std::pair<uint32, uint8>> buildSpells;
+        QueryResult spellRes = CharacterDatabase.Query(
+            "SELECT spell, level FROM coa_build_creator_spell WHERE entry = {} ORDER BY slot ASC",
+            chosenEntry);
+
+        if (spellRes)
+        {
+            do
+            {
+                Field* fields = spellRes->Fetch();
+                uint32 spellId = fields[0].Get<uint32>();
+                uint32 reqLevel = fields[1].Get<uint32>();
+                if (spellId)
+                    buildSpells.push_back({ spellId, static_cast<uint8>(reqLevel) });
+            } while (spellRes->NextRow());
+        }
+
+        AscensionWildcard::WildcardArchetypeResult res = AscensionWildcard::ApplyArchetypeBuild(
+            bot, specIndex, chosenPrimaryStat, buildSpells, chosenId);
+
+        if (!res.Success)
+        {
+            LOG_ERROR("module.coa-playerbots", "BotMgr: failed to apply archetype '{}' to bot '{}' (guid {}): {}",
+                chosenId, bot->GetName(), bot->GetGUID().GetCounter(), res.Reason);
+            return;
+        }
+
+        LOG_INFO("module.coa-playerbots", "BotMgr: Wildcard bot '{}' (guid {}) applied archetype '{}' (id: {}, roleMask: {}, primaryStat: {}, {} spells applied at lvl {} - result: {}).",
+            bot->GetName(), bot->GetGUID().GetCounter(), chosenName, chosenId, chosenRoles, res.PrimaryStat, res.AppliedSpells, level, res.Reason);
+    }
+    else
+    {
+        LOG_WARN("module.coa-playerbots", "BotMgr: no valid archetype found for Wildcard bot '{}' (guid {}) - aborting setup.",
+            bot->GetName(), bot->GetGUID().GetCounter());
+        return;
+    }
+
+    bot->InitTalentForLevel();
+    bot->SaveToDB(false, false);
+}
+
 namespace
 {
-// Defined further down in this same (TU-wide) unnamed namespace; forward-declared here so
-// ProcessPendingRandomBotSpawns can hand it to spawnrandom bots too, same as spawnleveled already does.
-void ApplyFreshBotSetup(Player* bot, uint8 level);
+struct RebornExtraSpell
+{
+    uint8 classId;
+    uint8 level;
+    uint32 spell;
+};
+
+#include "RebornExtraSpells.inc"
+}
+
+uint32 LearnRebornExtraSpells(Player* bot)
+{
+    if (!bot || BotAI::GetBotRuleset(bot) != BotAI::BotRuleset::Reborn)
+        return 0;
+
+    // The stock trainer table the setup reads leaves out part of what a Reborn trainer teaches (demons, pet spells,
+    // poisons, stances, ...). Learned at the level a player could train them; a spell the bot knows is left alone.
+    uint32 learned = 0;
+    uint8 const classId = bot->getClass();
+    uint8 const level = bot->GetLevel();
+    for (RebornExtraSpell const& entry : REBORN_EXTRA_SPELLS)
+    {
+        if (entry.classId != classId || entry.level > level || bot->HasSpell(entry.spell) || !sSpellMgr->GetSpellInfo(entry.spell))
+            continue;
+        bot->learnSpell(entry.spell, false);
+        ++learned;
+    }
+    return learned;
+}
+
+void ApplyRebornBotSetup(Player* bot, uint8 level, uint32 forcedSpec)
+{
+    if (!bot)
+        return;
+
+    bot->LearnDefaultSkills();
+
+    uint8 classId = bot->getClass();
+
+    // 1. Level-aware class ability progression:
+    QueryResult trainerRes = WorldDatabase.Query(
+        "SELECT DISTINCT ts.SpellId, ts.ReqLevel FROM trainer_spell ts "
+        "JOIN trainer t ON t.Id = ts.TrainerId "
+        "WHERE t.Type = 0 AND t.Requirement = {} AND ts.ReqLevel <= {} "
+        "ORDER BY ts.ReqLevel ASC",
+        classId, level);
+
+    if (trainerRes)
+    {
+        do
+        {
+            Field* fields = trainerRes->Fetch();
+            uint32 spellId = fields[0].Get<uint32>();
+            uint32 reqLevel = fields[1].Get<uint32>();
+            if (spellId && reqLevel <= level && sSpellMgr->GetSpellInfo(spellId))
+            {
+                bot->learnSpell(spellId, false);
+
+                // Learn Reborn spell twin (+1100000 offset)
+                uint32 twinId = spellId + 1100000;
+                if (sSpellMgr->GetSpellInfo(twinId))
+                    bot->learnSpell(twinId, false);
+            }
+        } while (trainerRes->NextRow());
+    }
+
+    LearnRebornExtraSpells(bot);
+
+    // 2. Reborn Class Specializations and Non-Standard Roles:
+    uint32 maxSpecs = (classId == CLASS_SHAMAN || classId == CLASS_WARLOCK || classId == CLASS_DRUID) ? 4 : 3;
+    uint32 spec = forcedSpec;
+    if (!spec || spec > maxSpecs)
+    {
+        spec = bot->GetPlayerSetting("core.ascension_active_spec", 0).value;
+        if (!spec || spec > maxSpecs)
+        {
+            spec = BotTalentBuilds::ChooseRebornSpec(bot);
+            if (!spec || spec > maxSpecs)
+                spec = (bot->GetGUID().GetCounter() % maxSpecs) + 1;
+        }
+    }
+    bot->UpdatePlayerSetting("core.ascension_active_spec", 0, spec);
+    CharacterDatabase.DirectExecute(
+        "REPLACE INTO character_settings (guid, source, data) VALUES ({}, 'core.ascension_active_spec', '{} ')",
+        bot->GetGUID().GetCounter(), spec);
+
+    auto learnTwin = [bot](uint32 sId) {
+        if (sSpellMgr->GetSpellInfo(sId))
+        {
+            bot->learnSpell(sId, false);
+            uint32 twin = sId + 1100000;
+            if (sSpellMgr->GetSpellInfo(twin))
+                bot->learnSpell(twin, false);
+        }
+    };
+
+    // A. Shaman Spirit Guard Tank (spec 4)
+    if (classId == CLASS_SHAMAN && spec == 4)
+    {
+        static const std::vector<std::pair<uint32, uint8>> shamanTankSpells = {
+            { 8017, 1 }, { 8018, 8 }, { 8019, 16 }, { 10399, 24 }, { 16314, 34 }, { 16315, 44 }, { 16316, 54 },
+            { 8042, 4 }, { 8044, 8 }, { 8045, 14 }, { 8046, 24 }, { 10412, 36 }, { 10413, 48 }, { 10414, 60 },
+            { 324, 8 }, { 325, 16 }, { 905, 24 }, { 945, 32 }, { 8134, 40 }, { 10431, 48 }, { 10432, 56 },
+            { 8071, 4 }, { 8154, 14 }, { 8155, 24 }, { 10406, 34 }, { 10407, 44 }, { 10408, 54 },
+            { 8024, 20 }, { 8027, 30 }, { 8030, 40 },
+            { 8160, 10 }, { 8161, 20 }, { 10442, 30 }
+        };
+        for (auto const& [sId, minLvl] : shamanTankSpells)
+        {
+            if (level >= minLvl)
+                learnTwin(sId);
+            else
+            {
+                bot->removeSpell(sId, SPEC_MASK_ALL, false);
+                bot->removeSpell(sId + 1100000, SPEC_MASK_ALL, false);
+            }
+        }
+        bot->SetSheath(SHEATH_STATE_MELEE);
+    }
+    // B. Warlock Dark Apotheosis Tank (spec 4)
+    else if (classId == CLASS_WARLOCK && spec == 4)
+    {
+        constexpr uint32 DARK_APOTHEOSIS_FORM = 1154321;
+        constexpr uint32 DEMONIC_SLASH = 1159674;
+        constexpr uint32 DEMONIC_LEAP = 1161363;
+        constexpr uint32 TWILIGHT_WARD = 1161294;
+        constexpr uint32 PASSIVE_1 = 1154322;
+        constexpr uint32 PASSIVE_2 = 1154323;
+
+        if (level >= 10)
+        {
+            for (uint32 sId : { DARK_APOTHEOSIS_FORM, DEMONIC_SLASH, DEMONIC_LEAP, TWILIGHT_WARD, PASSIVE_1, PASSIVE_2 })
+            {
+                if (sSpellMgr->GetSpellInfo(sId))
+                    bot->learnSpell(sId, false);
+            }
+            if (!bot->HasAura(DARK_APOTHEOSIS_FORM))
+                bot->CastSpell(bot, DARK_APOTHEOSIS_FORM, true);
+        }
+    }
+    // C. Druid Guardian Bear Tank (spec 4)
+    else if (classId == CLASS_DRUID && spec == 4)
+    {
+        static const std::vector<std::pair<uint32, uint8>> bearSpells = {
+            { 5487, 10 }, { 9634, 40 },
+            { 6807, 10 }, { 779, 16 }, { 99, 10 }, { 6795, 10 }, { 5229, 12 }, { 22842, 36 }
+        };
+        for (auto const& [sId, minLvl] : bearSpells)
+        {
+            if (level >= minLvl)
+                learnTwin(sId);
+            else
+            {
+                bot->removeSpell(sId, SPEC_MASK_ALL, false);
+                bot->removeSpell(sId + 1100000, SPEC_MASK_ALL, false);
+            }
+        }
+        if (level >= 10 && !bot->HasAura(5487) && !bot->HasAura(9634))
+            bot->CastSpell(bot, level >= 40 ? 9634 : 5487, true);
+    }
+    // D. Paladin Protection (spec 2)
+    else if (classId == CLASS_PALADIN && spec == 2)
+    {
+        static const std::vector<std::pair<uint32, uint8>> protSpells = {
+            { 20154, 1 }, { 465, 1 }, { 25780, 16 }, { 26573, 20 }, { 20925, 40 }
+        };
+        for (auto const& [sId, minLvl] : protSpells)
+        {
+            if (level >= minLvl)
+                learnTwin(sId);
+            else
+            {
+                bot->removeSpell(sId, SPEC_MASK_ALL, false);
+                bot->removeSpell(sId + 1100000, SPEC_MASK_ALL, false);
+            }
+        }
+        if (level >= 16 && !bot->HasAura(25780))
+            bot->CastSpell(bot, 25780, true);
+    }
+    // E. Warrior Protection (spec 3)
+    else if (classId == CLASS_WARRIOR && spec == 3)
+    {
+        static const std::vector<std::pair<uint32, uint8>> protSpells = {
+            { 71, 10 }, { 355, 10 }, { 72, 12 }, { 6572, 14 }, { 2565, 16 }, { 1160, 14 }, { 23922, 40 }
+        };
+        for (auto const& [sId, minLvl] : protSpells)
+        {
+            if (level >= minLvl)
+                learnTwin(sId);
+            else
+            {
+                bot->removeSpell(sId, SPEC_MASK_ALL, false);
+                bot->removeSpell(sId + 1100000, SPEC_MASK_ALL, false);
+            }
+        }
+        if (level >= 10 && !bot->HasAura(71))
+            bot->CastSpell(bot, 71, true);
+    }
+
+    // 3. Remove out-of-level trainer spells that may have lingered from template cloning
+    QueryResult highLvlSpells = WorldDatabase.Query(
+        "SELECT DISTINCT ts.SpellId FROM trainer_spell ts "
+        "JOIN trainer t ON t.Id = ts.TrainerId "
+        "WHERE t.Type = 0 AND t.Requirement = {} AND ts.ReqLevel > {}",
+        classId, level);
+    if (highLvlSpells)
+    {
+        do
+        {
+            uint32 sId = highLvlSpells->Fetch()[0].Get<uint32>();
+            bot->removeSpell(sId, SPEC_MASK_ALL, false);
+            bot->removeSpell(sId + 1100000, SPEC_MASK_ALL, false);
+        } while (highLvlSpells->NextRow());
+    }
+
+    // 4. Guarantee no out-of-level class spells remain
+    AscensionWarcraftReborn::ForgetClassSpellsAbove(bot, level);
+
+    // 5. Apply validated Reborn Mystic Enchants
+    std::vector<AscensionMysticEnchant::GuideEnchant> recommendedEnchants =
+        AscensionMysticEnchant::RecommendEnchants(bot, 7);
+    if (!recommendedEnchants.empty())
+    {
+        AscensionMysticEnchant::ApplyGuide(bot, recommendedEnchants, true);
+    }
+
+    bot->InitTalentForLevel();
+    bot->SaveToDB(false, false);
+
+    LOG_INFO("module.coa-playerbots", "BotMgr: Reborn bot '{}' (guid {}, class {}, spec {}) initialized at lvl {} with {} mystic enchants.",
+        bot->GetName(), bot->GetGUID().GetCounter(), uint32(classId), spec, level, recommendedEnchants.size());
+}
+
+namespace
+{
+void ApplyFreshBotSetup(Player* bot, uint8 level, uint32 forcedSpec = 0, std::string const& requestedArchetype = "");
 
 // Available races for bot spawning.
 // Respects custom races switches and bot exclusion settings:
@@ -253,7 +803,14 @@ struct ClassTemplates
 // with only one, a class existed for one faction alone, and 311 Horde bots were split across the
 // five classes whose lowest-guid template happened to be Horde -- confirmed live at 52-75 bots each
 // for those against 12-25 for everything else.
-std::unordered_map<uint8, ClassTemplates> BuildClassTemplateRoster()
+uint32 FindOrCreateBotAccount(std::string const& prefix, uint32 charactersPerAccount, ChatHandler* handler,
+    BotCreationPolicy::Source source = BotCreationPolicy::Source::ImplicitSystem, bool inExplicitBatch = false);
+ObjectGuid::LowType CreateBotClone(uint8 race, ChatHandler* handler, uint8 level, uint8 forcedClassId = 0,
+    uint32 forcedSpec = 0, std::string const& requestedArchetype = "",
+    BotCreationPolicy::Source source = BotCreationPolicy::Source::ImplicitSystem, bool inExplicitBatch = false);
+std::string Zeros(uint32 count);
+
+std::unordered_map<uint8, ClassTemplates> BuildClassTemplateRoster(bool allowTemplateSynthesis = false)
 {
     std::string prefix = sConfigMgr->GetOption<std::string>("CoaBots.RandomSpawn.AccountPrefix", "CoaBotHost");
     std::unordered_set<uint32> botAccounts;
@@ -267,32 +824,138 @@ std::unordered_map<uint8, ClassTemplates> BuildClassTemplateRoster()
         } while (botAccountsResult->NextRow());
     }
 
-    std::unordered_map<uint8, ClassTemplates> roster;
-    QueryResult result = CharacterDatabase.Query(
-        "SELECT class, guid, race, account FROM characters WHERE account <> 1 AND level >= 80 "
-        "AND class BETWEEN 12 AND 32 ORDER BY guid");
-    if (!result)
-        return roster;
-    do
-    {
-        Field* fields = result->Fetch();
-        if (botAccounts.count(fields[3].Get<uint32>()))
-            continue;
+    BotAI::BotRuleset ruleset = BotAI::GetServerRuleset();
+    std::string classFilter;
+    std::vector<uint8> requiredClasses;
 
-        uint8 race = fields[2].Get<uint8>();
-        size_t team = Player::TeamIdForRace(race) == TEAM_ALLIANCE ? 0 : 1;
-        ClassTemplate& slot = roster[fields[0].Get<uint8>()].byTeam[team];
-        if (!slot.guid)
-            slot = ClassTemplate{ fields[1].Get<uint32>(), race };
-    } while (result->NextRow());
+    if (ruleset == BotAI::BotRuleset::Reborn)
+    {
+        classFilter = "((class BETWEEN 1 AND 9) OR class = 11)";
+        requiredClasses = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 11 };
+    }
+    else if (ruleset == BotAI::BotRuleset::Wildcard)
+    {
+        classFilter = "class = 10";
+        requiredClasses = { 10 };
+    }
+    else // CoA
+    {
+        classFilter = "class BETWEEN 12 AND 32";
+        for (uint8 c = 12; c <= 32; ++c)
+            requiredClasses.push_back(c);
+    }
+
+    uint8 serverMaxLevel = sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL);
+    uint32 targetLevel = std::min<uint32>(serverMaxLevel, 80);
+
+    std::unordered_map<uint8, ClassTemplates> roster;
+
+    // 1. High-level templates first
+    QueryResult result = CharacterDatabase.Query(
+        "SELECT class, guid, race, account FROM characters WHERE account <> 1 AND level >= {} "
+        "AND " + classFilter + " ORDER BY guid", targetLevel);
+
+    // 2. Fallback: characters of any level
+    if (!result)
+    {
+        result = CharacterDatabase.Query(
+            "SELECT class, guid, race, account FROM characters WHERE account <> 1 "
+            "AND " + classFilter + " ORDER BY level DESC, guid ASC");
+    }
+
+    if (result)
+    {
+        do
+        {
+            Field* fields = result->Fetch();
+            if (botAccounts.count(fields[3].Get<uint32>()))
+                continue;
+
+            uint8 race = fields[2].Get<uint8>();
+            size_t team = Player::TeamIdForRace(race) == TEAM_ALLIANCE ? 0 : 1;
+            ClassTemplate& slot = roster[fields[0].Get<uint8>()].byTeam[team];
+            if (!slot.guid)
+                slot = ClassTemplate{ fields[1].Get<uint32>(), race };
+        } while (result->NextRow());
+    }
+
+    // 3. Self-bootstrapping template synthesis: ONLY permitted during explicit admin spawn flows (PB-001).
+    if (!allowTemplateSynthesis)
+        return roster;
+
+    uint32 charactersPerAccount = sWorld->getIntConfig(CONFIG_CHARACTERS_PER_ACCOUNT);
+    for (uint8 classId : requiredClasses)
+    {
+        for (size_t team = 0; team < 2; ++team)
+        {
+            if (roster[classId].byTeam[team].guid != 0)
+                continue;
+
+            uint8 race = (team == 0) ? RACE_HUMAN : RACE_ORC;
+            if (ruleset == BotAI::BotRuleset::CoA)
+            {
+                auto const validRaces = GetValidBotRaces();
+                for (uint8 r : validRaces)
+                {
+                    if ((Player::TeamIdForRace(r) == TEAM_ALLIANCE ? 0 : 1) == team)
+                    {
+                        race = r;
+                        break;
+                    }
+                }
+            }
+
+            uint32 botAccountId = FindOrCreateBotAccount(prefix, charactersPerAccount, nullptr,
+                BotCreationPolicy::Source::ExplicitAdminCommand, true);
+            if (!botAccountId)
+                continue;
+
+            ObjectGuid::LowType templateGuid = sObjectMgr->GetGenerator<HighGuid::Player>().Generate();
+            std::string tmplName = GenerateUniqueName(race, 0);
+            if (tmplName.empty())
+                tmplName = "Tmpl" + std::to_string(classId) + "T" + std::to_string(team) + "G" + std::to_string(templateGuid % 10000);
+
+            PlayerInfo const* pInfo = sObjectMgr->GetPlayerInfo(race, classId);
+            if (!pInfo)
+                pInfo = sObjectMgr->GetPlayerInfo(race, 1);
+
+            uint32 mapId = pInfo ? pInfo->mapId : 0;
+            uint32 zoneId = pInfo ? pInfo->areaId : 0;
+            float posX = pInfo ? pInfo->positionX : 0.0f;
+            float posY = pInfo ? pInfo->positionY : 0.0f;
+            float posZ = pInfo ? pInfo->positionZ : 0.0f;
+            float ori = pInfo ? pInfo->orientation : 0.0f;
+
+            CharacterDatabase.DirectExecute(
+                "INSERT INTO characters (guid, account, name, race, class, gender, level, xp, money, "
+                "position_x, position_y, position_z, map, orientation, taximask, exploredZones, knownTitles, innTriggerId) "
+                "VALUES ({}, {}, '{}', {}, {}, 0, 1, 0, 0, {}, {}, {}, {}, {}, '{}', '{}', '{}', 0)",
+                templateGuid, botAccountId, tmplName, uint32(race), uint32(classId),
+                posX, posY, posZ, mapId, ori, Zeros(14), Zeros(128), Zeros(6));
+
+            CharacterDatabase.DirectExecute(
+                "INSERT INTO character_homebind (guid, mapId, zoneId, posX, posY, posZ) "
+                "VALUES ({}, {}, {}, {}, {}, {})",
+                templateGuid, mapId, zoneId, posX, posY, posZ);
+
+            sCharacterCache->AddCharacterCacheEntry(ObjectGuid::Create<HighGuid::Player>(templateGuid),
+                botAccountId, tmplName, 0, race, classId, 1);
+
+            roster[classId].byTeam[team] = ClassTemplate{ templateGuid, race };
+            LOG_INFO("module.coa-playerbots", "BotMgr: synthesized starter template for class {} team {} race {} (guid {}).",
+                uint32(classId), uint32(team), uint32(race), templateGuid);
+        }
+    }
+
     return roster;
 }
 
-std::unordered_map<uint8, ClassTemplates> const& GetClassTemplateRoster(bool refresh = false)
+std::unordered_map<uint8, ClassTemplates> const& GetClassTemplateRoster(bool refresh = false,
+    bool allowTemplateSynthesis = false)
 {
     static std::unordered_map<uint8, ClassTemplates> cachedRoster;
     if (refresh || cachedRoster.empty())
-        cachedRoster = BuildClassTemplateRoster();
+        cachedRoster = BuildClassTemplateRoster(allowTemplateSynthesis);
     return cachedRoster;
 }
 
@@ -327,8 +990,19 @@ bool s_botAccountLookupInitialized = false;
 // next one in sequence. Bots need their own accounts -- never account 1, and account 2's own
 // pool is small and shared with hand-made test characters -- so a large batch has somewhere
 // to keep going once any single account fills up.
-uint32 FindOrCreateBotAccount(std::string const& prefix, uint32 charactersPerAccount, ChatHandler* handler)
+uint32 FindOrCreateBotAccount(std::string const& prefix, uint32 charactersPerAccount, ChatHandler* handler,
+    BotCreationPolicy::Source source, bool inExplicitBatch)
 {
+    BotCreationPolicy::Decision const policy =
+        BotCreationPolicy::Evaluate(source, handler != nullptr, inExplicitBatch, sBotMgr->BotsEnabled());
+    if (!policy.allowed)
+    {
+        LOG_ERROR("module.coa-playerbots",
+            "BotSpawn: blocked bot account creation (source={}, reason={}).",
+            BotCreationPolicy::SourceName(source), policy.reason);
+        return 0;
+    }
+
     if (!s_botAccountLookupInitialized || s_cachedBotAccountPrefix != prefix)
     {
         s_botAccountLookupInitialized = true;
@@ -564,11 +1238,11 @@ void SpawnRandomBots(uint32 requestedCount, ChatHandler* handler)
 
     // Fail fast on a broken setup up front, rather than queuing a batch that would just fail
     // bot-by-bot once ProcessPendingRandomBotSpawns starts draining it.
-    if (GetClassTemplateRoster(true).empty())
+    if (GetClassTemplateRoster(true, true).empty())
     {
         if (handler)
             handler->PSendSysMessage(
-                "BotMgr: no usable template characters found (need at least one level 80+ character "
+                "BotMgr: no usable template characters found (need at least one template character "
                 "per class, not on account 1).");
         return;
     }
@@ -636,7 +1310,7 @@ void ProcessPendingRandomBotSpawns(uint32 diff)
         for (uint32 attempt = 0; attempt < MAX_RACE_ATTEMPTS && !newGuid; ++attempt)
         {
             uint8 race = validRaces[RandomInt(0, validRaces.size() - 1)];
-            newGuid = CreateOneRandomBot(race, nullptr);
+            newGuid = CreateBotClone(race, nullptr, 0, 0, 0, "", BotCreationPolicy::Source::ExplicitAdminCommand, true);
         }
 
         if (!newGuid)
@@ -732,8 +1406,30 @@ std::vector<std::pair<std::string, std::string>> FreshCharacterOverrides(uint8 l
 // substituting a different class when no matching-faction template exists for it. Callers that
 // need every class covered (SpawnClassFleet) need to know which ones are missing, not have gaps
 // papered over.
-ObjectGuid::LowType CreateBotClone(uint8 race, ChatHandler* handler, uint8 level, uint8 forcedClassId = 0)
+ObjectGuid::LowType CreateBotClone(uint8 race, ChatHandler* handler, uint8 level, uint8 forcedClassId,
+    uint32 forcedSpec, std::string const& requestedArchetype,
+    BotCreationPolicy::Source source, bool inExplicitBatch)
 {
+    BotCreationPolicy::Decision const policy =
+        BotCreationPolicy::Evaluate(source, handler != nullptr, inExplicitBatch, sBotMgr->BotsEnabled());
+    if (!policy.allowed)
+    {
+        LOG_ERROR("module.coa-playerbots",
+            "BotSpawn: blocked implicit bot character creation (source={}, reason={}, race={}, level={}).",
+            BotCreationPolicy::SourceName(source), policy.reason, uint32(race), uint32(level));
+        return 0;
+    }
+
+    uint8 const checkLevel = level ? level : uint8(sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL));
+    std::string validationError;
+    if (!ValidateCustomSpawnParams(1, checkLevel, forcedClassId, forcedSpec, requestedArchetype, validationError))
+    {
+        LOG_ERROR("module.coa-playerbots", "BotMgr: rejected bot creation request: {}", validationError);
+        if (handler)
+            handler->PSendSysMessage("BotMgr: rejected bot creation request: {}.", validationError);
+        return 0;
+    }
+
     auto const allowedRaces = GetValidBotRaces();
     if (std::find(allowedRaces.begin(), allowedRaces.end(), race) == allowedRaces.end())
         return 0;
@@ -776,6 +1472,19 @@ ObjectGuid::LowType CreateBotClone(uint8 race, ChatHandler* handler, uint8 level
         return 0;
     }
 
+    // The client data also names races that have no starting data for a class: such a character is created and
+    // then refused by the core at every login.
+    availableClasses.erase(std::remove_if(availableClasses.begin(), availableClasses.end(),
+        [race](uint8 candidate) { return !sObjectMgr->GetPlayerInfo(race, candidate); }), availableClasses.end());
+
+    if (availableClasses.empty())
+    {
+        if (handler)
+            handler->PSendSysMessage("BotMgr: race {} has no starting data for any available class -- skipped.",
+                uint32(race));
+        return 0;
+    }
+
     uint8 classId;
     if (forcedClassId)
     {
@@ -783,8 +1492,9 @@ ObjectGuid::LowType CreateBotClone(uint8 race, ChatHandler* handler, uint8 level
         {
             if (handler)
                 handler->PSendSysMessage(
-                    "BotMgr: class {} has no level 80+ template character of race {}'s faction "
-                    "(not on account 1) -- skipped, not substituted.", uint32(forcedClassId), uint32(race));
+                    "BotMgr: class {} has no level 80+ template character of race {}'s faction (not on account 1) "
+                    "or race {} cannot be that class -- skipped, not substituted.", uint32(forcedClassId),
+                    uint32(race), uint32(race));
             return 0;
         }
         classId = forcedClassId;
@@ -794,7 +1504,7 @@ ObjectGuid::LowType CreateBotClone(uint8 race, ChatHandler* handler, uint8 level
 
     std::string accountPrefix = sConfigMgr->GetOption<std::string>("CoaBots.RandomSpawn.AccountPrefix", "CoaBotHost");
     uint32 charactersPerAccount = sWorld->getIntConfig(CONFIG_CHARACTERS_PER_ACCOUNT);
-    uint32 accountId = FindOrCreateBotAccount(accountPrefix, charactersPerAccount, handler);
+    uint32 accountId = FindOrCreateBotAccount(accountPrefix, charactersPerAccount, handler, source, inExplicitBatch);
     if (!accountId)
         return 0;
 
@@ -825,10 +1535,31 @@ ObjectGuid::LowType CreateBotClone(uint8 race, ChatHandler* handler, uint8 level
     uint32 spec = 0;
     if (level)
     {
-        spec = RollSpecForClass(classId);
+        // A Reborn bot's spec is chosen at its first login, against the bots already online, so that the tank and
+        // healer shares hold (BotTalentBuilds::ChooseRebornSpec). 0 leaves that choice open.
+        bool const chosenAtLogin = BotAI::GetServerRuleset() == BotAI::BotRuleset::Reborn;
+        spec = forcedSpec ? forcedSpec : chosenAtLogin ? 0 : RollSpecForClass(classId);
         CharacterDatabase.DirectExecute(
             "REPLACE INTO character_settings (guid, source, data) VALUES ({}, 'core.ascension_active_spec', '{} ')",
             newGuid, spec);
+        if (!requestedArchetype.empty())
+        {
+            uint32 specIdx = (spec > 0) ? (spec - 1) : 0;
+            CharacterDatabasePreparedStatement* activeStmt = CharacterDatabase.GetPreparedStatement(CHAR_REP_COA_BUILD_CREATOR_ACTIVE);
+            activeStmt->SetData(0, newGuid);
+            activeStmt->SetData(1, uint8(specIdx));
+            activeStmt->SetData(2, requestedArchetype);
+            activeStmt->SetData(3, 1);
+            activeStmt->SetData(4, 0);
+            CharacterDatabase.Execute(activeStmt);
+        }
+    }
+
+    if (classId == 10)
+    {
+        CharacterDatabase.DirectExecute(
+            "REPLACE INTO coa_character_gamemode (guid, gameMode) VALUES ({}, 64)",
+            newGuid);
     }
 
     uint8 cachedLevel = level ? level : 80;
@@ -842,14 +1573,15 @@ ObjectGuid::LowType CreateBotClone(uint8 race, ChatHandler* handler, uint8 level
 }
 }
 
-ObjectGuid::LowType CreateOneRandomBot(uint8 race, ChatHandler* handler)
+ObjectGuid::LowType CreateOneRandomBot(uint8 race, ChatHandler* handler, BotCreationPolicy::Source source)
 {
-    return CreateBotClone(race, handler, 0);
+    return CreateBotClone(race, handler, 0, 0, 0, "", source, false);
 }
 
-ObjectGuid::LowType CreateClassBot(uint8 classId, uint8 race, uint8 level, ChatHandler* handler)
+ObjectGuid::LowType CreateClassBot(uint8 classId, uint8 race, uint8 level, ChatHandler* handler,
+    BotCreationPolicy::Source source)
 {
-    return CreateBotClone(race, handler, level, classId);
+    return CreateBotClone(race, handler, level, classId, 0, "", source, false);
 }
 
 void SpawnClassFleet(uint8 race, uint8 level, ChatHandler* handler)
@@ -861,38 +1593,60 @@ void SpawnClassFleet(uint8 race, uint8 level, ChatHandler* handler)
         return;
     }
 
-    // The 21 custom Ascension classes, ids 12-32 -- same range BuildClassTemplateRoster's own
-    // query uses (line ~165). Synchronous, not queued: this is 21 bots for a controlled debugging
-    // population, not a several-hundred-bot batch, so none of SpawnRandomBots/SpawnLeveledBots'
-    // gradual-throttle machinery (built after a synchronous 1000-bot burst crashed the worldserver
-    // outright) is needed here.
-    // Fresh registry every run -- a re-spawn after `.botcmd purgeall` must not keep logging a
-    // deleted bot's old GUID under a slot number a brand new bot is about to reuse.
     BotAI::BotDebugLog::Clear();
-    GetClassTemplateRoster(true);
+    GetClassTemplateRoster(true, true);
+
+    BotAI::BotRuleset ruleset = BotAI::GetServerRuleset();
+    std::vector<uint8> classesToSpawn;
+    if (ruleset == BotAI::BotRuleset::Reborn)
+    {
+        classesToSpawn = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 11 };
+    }
+    else if (ruleset == BotAI::BotRuleset::Wildcard)
+    {
+        classesToSpawn = { 10, 10, 10, 10, 10 };
+    }
+    else
+    {
+        for (uint8 c = 12; c <= 32; ++c)
+            classesToSpawn.push_back(c);
+    }
 
     uint32 created = 0;
     std::vector<uint8> failedClasses;
-    for (uint8 classId = 12; classId <= 32; ++classId)
+    for (size_t i = 0; i < classesToSpawn.size(); ++i)
     {
-        ObjectGuid::LowType newGuid = CreateClassBot(classId, race, level, handler);
+        uint8 classId = classesToSpawn[i];
+        ObjectGuid::LowType newGuid = CreateClassBot(classId, race, level, handler,
+            BotCreationPolicy::Source::ExplicitAdminCommand);
         if (!newGuid)
         {
             failedClasses.push_back(classId);
             continue;
         }
 
-        uint8 slot = classId - 12 + 1;
+        uint8 slot = uint8(created + 1);
         BotAI::BotDebugLog::Register(ObjectGuid::Create<HighGuid::Player>(newGuid), slot);
 
         ++created;
-        sBotMgr->SpawnBot(newGuid, handler, [level](Player* bot) { ApplyFreshBotSetup(bot, level); });
+        sBotMgr->SpawnBot(newGuid, handler, [level, ruleset, i](Player* bot) {
+            if (ruleset == BotAI::BotRuleset::Wildcard)
+            {
+                // Assign archetypes 1..5 for Wildcard fleet bots
+                uint32 archetypeSpec = uint32((i % 5) + 1);
+                bot->UpdatePlayerSetting("core.ascension_active_spec", 0, archetypeSpec);
+                CharacterDatabase.DirectExecute(
+                    "REPLACE INTO character_settings (guid, source, data) VALUES ({}, 'core.ascension_active_spec', '{} ')",
+                    bot->GetGUID().GetCounter(), archetypeSpec);
+            }
+            ApplyFreshBotSetup(bot, level);
+        });
     }
 
     if (handler)
     {
-        handler->PSendSysMessage("BotMgr: spawnfleet created {} of 21 class bots (race {}, level {}).",
-            created, uint32(race), uint32(level));
+        handler->PSendSysMessage("BotMgr: spawnfleet created {} of {} class bots (race {}, level {}).",
+            created, uint32(classesToSpawn.size()), uint32(race), uint32(level));
         if (!failedClasses.empty())
         {
             std::string missing;
@@ -901,8 +1655,49 @@ void SpawnClassFleet(uint8 race, uint8 level, ChatHandler* handler)
             handler->PSendSysMessage("BotMgr: spawnfleet -- no matching-faction template for class id(s): {}.", missing);
         }
     }
-    LOG_INFO("module.coa-playerbots", "BotMgr: spawnfleet created {} of 21 class bots (race {}, level {}, {} missing).",
-        created, race, level, failedClasses.size());
+    LOG_INFO("module.coa-playerbots", "BotMgr: spawnfleet created {} of {} class bots (race {}, level {}, {} missing).",
+        created, classesToSpawn.size(), race, level, failedClasses.size());
+}
+
+void SpawnCustomBots(uint32 count, uint8 level, uint8 forcedClassId, uint32 forcedSpec, std::string const& requestedArchetype, ChatHandler* handler)
+{
+    if (!sBotMgr->BotsEnabled())
+    {
+        if (handler)
+            handler->SendSysMessage("BotMgr: companions are switched off (CoaBots.Enable = 0).");
+        return;
+    }
+
+    std::string validationError;
+    if (!ValidateCustomSpawnParams(count, level, forcedClassId, forcedSpec, requestedArchetype, validationError))
+    {
+        LOG_ERROR("module.coa-playerbots", "BotMgr: spawncustom rejected: {}", validationError);
+        if (handler)
+            handler->PSendSysMessage("BotMgr: spawncustom rejected: {}.", validationError);
+        return;
+    }
+
+    GetClassTemplateRoster(true, true);
+    uint32 created = 0;
+    for (uint32 i = 0; i < count; ++i)
+    {
+        uint8 race = (i % 2 == 1) ? 2 : 1;
+        ObjectGuid::LowType newGuid = CreateBotClone(race, handler, level, forcedClassId, forcedSpec,
+            requestedArchetype, BotCreationPolicy::Source::ExplicitAdminCommand, false);
+        if (!newGuid)
+            continue;
+
+        ++created;
+        sBotMgr->SpawnBot(newGuid, handler, [level, forcedSpec, requestedArchetype](Player* bot) {
+            ApplyFreshBotSetup(bot, level, forcedSpec, requestedArchetype);
+        });
+    }
+
+    if (handler)
+    {
+        handler->PSendSysMessage("BotMgr: spawncustom created and spawned {} of {} bots (level {}, class {}, spec {}).",
+            created, count, uint32(level), uint32(forcedClassId), forcedSpec);
+    }
 }
 
 namespace
@@ -979,6 +1774,7 @@ uint32 RollQualityCap(uint8 level)
 std::vector<uint32> GearPool(Player* bot, uint32 itemClass, uint32 subclass, uint32 inventoryType, uint8 level,
     uint32 qualityCap, size_t maxCount = 64)
 {
+    CoaBotPerf::Scope scope(CoaBotPerf::Metric::GearPool);
     std::vector<LevelItemCandidate> matches;
     for (uint32 window : { 5u, 255u })
     {
@@ -1016,6 +1812,7 @@ bool repairingGear = false;
 
 bool TryEquipBestOf(Player* bot, uint8 slot, std::vector<uint32> const& candidates, uint8 level)
 {
+    CoaBotPerf::Scope scope(CoaBotPerf::Metric::GearEquip);
     if (repairingGear)
         if (Item* existing = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
             if (BotGear::Allowed(bot, existing->GetTemplate()) || BotAI::IsProfessionTool(existing->GetTemplate()))
@@ -1224,7 +2021,7 @@ void GrantShapedProfessions(Player* bot, uint8 level)
 // callback -- it needs a real logged-in Player for learnSpell/SetSkill/StoreNewItemInBestSlots. The
 // order matters: bags before anything that goes in them, abilities from the book before talents
 // (a pick can build on an ability), skills before recipes (recipes are gated on skill).
-void ApplyFreshBotSetup(Player* bot, uint8 level)
+void ApplyFreshBotSetup(Player* bot, uint8 level, uint32 forcedSpec, std::string const& requestedArchetype)
 {
     if (!bot)
         return;
@@ -1242,20 +2039,32 @@ void ApplyFreshBotSetup(Player* bot, uint8 level)
     for (int i = 0; i < 4; ++i)
         bot->StoreNewItemInBestSlots(BAG_ITEM_ID, 1);
 
-    BotProgression::LearnAbilitiesFromBook(bot);
-
-    if (level >= 10)
+    BotAI::BotRuleset ruleset = BotAI::GetBotRuleset(bot);
+    if (ruleset == BotAI::BotRuleset::Wildcard)
     {
-        uint32 activeSpec = bot->GetPlayerSetting("core.ascension_active_spec", 0).value;
-        if (!activeSpec)
+        ApplyWildcardBotSetup(bot, level, requestedArchetype);
+    }
+    else if (ruleset == BotAI::BotRuleset::Reborn)
+    {
+        ApplyRebornBotSetup(bot, level, forcedSpec);
+    }
+    else
+    {
+        BotProgression::LearnAbilitiesFromBook(bot);
+
+        if (level >= 10)
         {
-            activeSpec = BotTalentBuilds::ChooseSpecForBot(bot);
-            if (activeSpec)
-                sBotMgr->LearnSpecialization(bot->GetGUID().GetCounter(), activeSpec, nullptr);
-        }
-        else
-        {
-            BotTalentBuilds::ApplyBuildForLevel(bot, level);
+            uint32 activeSpec = forcedSpec ? forcedSpec : bot->GetPlayerSetting("core.ascension_active_spec", 0).value;
+            if (!activeSpec)
+            {
+                activeSpec = BotTalentBuilds::ChooseSpecForBot(bot);
+                if (activeSpec)
+                    sBotMgr->LearnSpecialization(bot->GetGUID().GetCounter(), activeSpec, nullptr);
+            }
+            else
+            {
+                BotTalentBuilds::ApplyBuildForLevel(bot, level);
+            }
         }
     }
 
@@ -1326,19 +2135,27 @@ std::vector<LevelBracket> LevelBrackets()
 }
 
 // Weighted level roll for SpawnLeveledBots, driven by CoaBots.LeveledSpawn.Brackets and never above
-// the server's max player level.
+// the server's max player level (PB-003: exclude brackets above cap before weighted selection).
 uint8 RollWeightedLevel(uint8 serverMaxLevel = 80)
 {
-    std::vector<LevelBracket> brackets = LevelBrackets();
+    std::vector<LevelBracket> const rawBrackets = LevelBrackets();
+    std::vector<BotLevelBracketPolicy::Bracket> policyInput;
+    policyInput.reserve(rawBrackets.size());
+    for (LevelBracket const& b : rawBrackets)
+        policyInput.push_back({ b.low, b.high, b.weight });
+
+    std::vector<BotLevelBracketPolicy::Bracket> const brackets =
+        BotLevelBracketPolicy::FilterForCap(policyInput, serverMaxLevel);
+
     uint32 total = 0;
-    for (LevelBracket const& bracket : brackets)
+    for (auto const& bracket : brackets)
         total += bracket.weight;
 
     uint32 roll = RandomInt(1, total);
-    for (LevelBracket const& bracket : brackets)
+    for (auto const& bracket : brackets)
     {
         if (roll <= bracket.weight)
-            return std::min<uint8>(uint8(RandomInt(bracket.low, bracket.high)), serverMaxLevel);
+            return uint8(RandomInt(bracket.low, bracket.high));
         roll -= bracket.weight;
     }
     return 1;
@@ -1456,7 +2273,7 @@ void SpawnLeveledBots(uint32 requestedCount, ChatHandler* handler)
         return;
     }
 
-    if (GetClassTemplateRoster(true).empty())
+    if (GetClassTemplateRoster(true, true).empty())
     {
         if (handler)
             handler->PSendSysMessage(
@@ -1504,7 +2321,7 @@ void ResetAccountLookupCache()
 {
     s_botAccountLookupInitialized = false;
     s_lastBotAccountIndex = 1;
-    GetClassTemplateRoster(true);
+    GetClassTemplateRoster(true, false);
 }
 
 void ProcessPendingLeveledBotSpawns(uint32 diff)
@@ -1543,7 +2360,8 @@ void ProcessPendingLeveledBotSpawns(uint32 diff)
         for (uint32 attempt = 0; attempt < MAX_RACE_ATTEMPTS && !newGuid; ++attempt)
         {
             uint8 race = validRaces[RandomInt(0, validRaces.size() - 1)];
-            newGuid = CreateBotClone(race, nullptr, level);
+            newGuid = CreateBotClone(race, nullptr, level, 0, 0, "",
+                BotCreationPolicy::Source::ExplicitAdminCommand, true);
         }
 
         if (!newGuid)
@@ -1573,7 +2391,9 @@ void ProcessPendingLeveledBotSpawns(uint32 diff)
 }
 ObjectGuid::LowType SpawnClassBot(uint8 classId, uint8 race, uint8 level, ChatHandler* handler)
 {
-    ObjectGuid::LowType guid = CreateClassBot(classId, race, level, handler);
+    GetClassTemplateRoster(false, true);
+    ObjectGuid::LowType guid = CreateClassBot(classId, race, level, handler,
+        BotCreationPolicy::Source::TrainingArena);
     if (guid) sBotMgr->SpawnBot(guid, handler, [level](Player* bot) { ApplyFreshBotSetup(bot, level); });
     return guid;
 }

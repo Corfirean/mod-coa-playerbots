@@ -11,8 +11,10 @@
 #ifndef COA_PLAYERBOTS_BOT_SPAWN_RANDOM_H
 #define COA_PLAYERBOTS_BOT_SPAWN_RANDOM_H
 
+#include "BotCreationPolicy.h"
 #include "Define.h"
 #include "ObjectGuid.h"
+#include <string>
 
 class ChatHandler;
 class Player;
@@ -39,7 +41,10 @@ void ProcessPendingRandomBotSpawns(uint32 diff);
 // specific side. Random class/name/gender, same cloning mechanism as SpawnRandomBots. Does NOT
 // log the bot in -- returns 0 on failure (no template roster, no free/creatable account),
 // otherwise the new character's guid for the caller to pass to BotMgr::SpawnBot when ready.
-ObjectGuid::LowType CreateOneRandomBot(uint8 race, ChatHandler* handler = nullptr);
+// Explicit creation only (PB-001): implicit background callers (LFG/BG fill, world ticks)
+// are forbidden from creating new accounts or characters.
+ObjectGuid::LowType CreateOneRandomBot(uint8 race, ChatHandler* handler = nullptr,
+    BotCreationPolicy::Source source = BotCreationPolicy::Source::ImplicitSystem);
 
 // `.botcmd spawnleveled [count]` -- same gradual-queue mechanism as SpawnRandomBots, but each
 // bot gets a random level (weighted mostly 1-10, tapering off toward 80 -- see
@@ -79,7 +84,8 @@ void GrantAllProfessions(Player* bot, uint8 level);
 // for a debugging population that needs guaranteed class coverage. Returns 0 (and reports via
 // handler) if that class has no matching-faction template character, rather than silently
 // substituting a different class.
-ObjectGuid::LowType CreateClassBot(uint8 classId, uint8 race, uint8 level, ChatHandler* handler = nullptr);
+ObjectGuid::LowType CreateClassBot(uint8 classId, uint8 race, uint8 level, ChatHandler* handler = nullptr,
+    BotCreationPolicy::Source source = BotCreationPolicy::Source::ImplicitSystem);
 
 // `.botcmd spawnfleet <race> <level>` -- one bot per custom class (ids 12-32, 21 total), same
 // race and level, logged in immediately and synchronously (no gradual-queue throttling; this is
@@ -87,6 +93,15 @@ ObjectGuid::LowType CreateClassBot(uint8 classId, uint8 race, uint8 level, ChatH
 // had no matching-faction template instead of silently skipping or substituting them.
 void SpawnClassFleet(uint8 race, uint8 level, ChatHandler* handler = nullptr);
 ObjectGuid::LowType SpawnClassBot(uint8 classId, uint8 race, uint8 level, ChatHandler* handler = nullptr);
+
+bool IsValidBuildUuid(std::string const& id);
+bool ValidateCustomSpawnParams(uint32 count, uint8 level, uint8 forcedClassId, uint32 forcedSpec, std::string const& requestedArchetype, std::string& errorOut);
+void ApplyWildcardBotSetup(Player* bot, uint8 level, std::string const& requestedBuildId = "");
+void ApplyRebornBotSetup(Player* bot, uint8 level, uint32 forcedSpec = 0);
+// Reborn abilities of the bot's class (up to its level) that the stock trainer table does not teach; returns how many it learned.
+// Safe to repeat: a bot made before this existed gets them once per login.
+uint32 LearnRebornExtraSpells(Player* bot);
+void SpawnCustomBots(uint32 count, uint8 level, uint8 forcedClassId = 0, uint32 forcedSpec = 0, std::string const& requestedArchetype = "", ChatHandler* handler = nullptr);
 }
 
 #endif // COA_PLAYERBOTS_BOT_SPAWN_RANDOM_H

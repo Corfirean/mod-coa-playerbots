@@ -22,6 +22,10 @@ struct MovementStats
     uint64 mountAttempts = 0;
     uint64 mountSuccesses = 0;
     uint64 dismounts = 0;
+    uint64 pathQueries = 0;     // PathGenerator::CalculatePath + RouteWaypoint queries
+    uint64 sharedNoPathHits = 0; // Cross-bot shared no-path cache short-circuits
+    uint64 legSwitchbacksHandled = 0; // Route-aware leg progress ticks that deferred false stall
+    uint64 verticalRejections = 0; // 2D arrivals rejected due to vertical floor separation
 };
 
 namespace BotMovement
@@ -148,6 +152,10 @@ namespace BotMovement
     // Returns a safe value-copy snapshot of aggregated telemetry counters.
     MovementStats Stats();
     std::size_t CachedPathFailures();
+
+    // Queries the 3D navmesh path length from the bot to (gx, gy, gz) to verify same-floor topological reachability.
+    // Returns true if a navmesh query is available (with outLength >= 0.0f on a complete path, or -1.0f if unreachable/disconnected).
+    bool QueryDirectPathLength(Player const* bot, float gx, float gy, float gz, float& outLength);
 
     // Diagnostics and command inspection
     std::string Describe(Player* bot);

@@ -23,6 +23,7 @@
 #include "Log.h"
 #include "Map.h"
 #include "ObjectAccessor.h"
+#include "ObjectMgr.h"
 #include "Player.h"
 #include "TemporarySummon.h"
 #include "SpellAuras.h"
@@ -30,6 +31,7 @@
 #include "SpellMgr.h"
 #include "ThreatManager.h"
 #include "WorldSession.h"
+#include "engine/BotRuleset.h"
 #include "engine/CombatContext.h"
 #include "engine/SpecStrategyRegistry.h"
 #include "engine/SpellPredicates.h"
@@ -592,6 +594,20 @@ void DungeonProbe(ChatHandler* h, std::string const& verb, std::istringstream& i
         uint32 map = 0; float x = 0, y = 0, z = 0, o = 0; std::string all;
         if (!(input >> map >> x >> y >> z >> o)) throw std::runtime_error("dgo <leader> <map> <x> <y> <z> <o> [all]");
         input >> all;
+        // The quest an instance asks for (Old Hillsbrad: "The Caverns of Time") is not what a test group is about: hand it over before the teleport.
+        auto grantAccess = [&](Player* member)
+        {
+            if (DungeonProgressionRequirements const* req = sObjectMgr->GetAccessRequirement(map, member->GetDifficulty(false)))
+                for (ProgressionRequirement const* quest : req->quests)
+                    if (quest && (quest->faction == TEAM_NEUTRAL || quest->faction == member->GetTeamId()) && !member->IsQuestRewarded(quest->id))
+                        member->SetRewardedQuest(quest->id);
+        };
+        grantAccess(leader);
+        if (all == "all")
+            if (Group* accessGroup = leader->GetGroup())
+                for (auto const& slot : accessGroup->GetMemberSlots())
+                    if (Player* m = ObjectAccessor::FindPlayer(slot.guid); m && m != leader)
+                        grantAccess(m);
         leader->TeleportTo(map, x, y, z, o);
         if (all == "all")
             if (Group* group = leader->GetGroup())
@@ -703,7 +719,7 @@ void DungeonProbe(ChatHandler* h, std::string const& verb, std::istringstream& i
             j["cmb"] = m->IsInCombat();
             j["moving"] = m->isMoving();
             if (Unit* v = m->GetVictim()) { j["tgt"] = v->GetName(); j["td"] = m->GetDistance(v); }
-            if (m != leader) j["dbg"] = BotAI::DebugState(m);
+            j["dbg"] = BotAI::DebugState(m);
             if (auto stats = probeStats.find(m->GetGUID()); stats != probeStats.end())
             {
                 j["dmg"] = stats->second.damage; j["heal"] = stats->second.healing; j["taken"] = stats->second.taken;
@@ -993,7 +1009,8 @@ void Command(ChatHandler* h, std::string const& args)
                 throw std::runtime_error("Participant " + std::to_string(memberGuid.GetCounter()) +
                     " must be unguilded, outside BG/taxi/teleport");
             uint32 spec = p->GetPlayerSetting("core.ascension_active_spec", 0).value;
-            if (!spec || !BotTalentBuilds::GetBuild(p->getClass(), spec))
+            BotAI::BotRuleset const ruleset = BotAI::GetBotRuleset(p);
+            if (!spec || (ruleset == BotAI::BotRuleset::CoA && !BotTalentBuilds::GetBuild(p->getClass(), spec)))
                 throw std::runtime_error("Participant needs an existing curated specialization build");
             if (p->GetGroup() && (!scenario.group || p->GetGroup() != bot->GetGroup() || p->GetGroup()->GetMembersCount() != 5))
                 throw std::runtime_error("Use an ungrouped candidate or an existing five-bot training party");
@@ -1018,9 +1035,22 @@ void Command(ChatHandler* h, std::string const& args)
             BotAI::ClearRoleOverride(m.guid);
             BotAI::SetRole(m.guid, BotAI::GetRoleForClassSpec(p->getClass(), m.spec));
             m.role = Role(p);
-            p->GiveLevel(uint8(sConfigMgr->GetOption<uint32>("CoaBots.Training.DefaultLevel", 60)));
-            BotProgression::LearnAbilitiesFromBook(p);
-            BotTalentBuilds::ApplyBuildForLevel(p, p->GetLevel());
+            BotAI::BotRuleset const ruleset = BotAI::GetBotRuleset(p);
+            if (ruleset == BotAI::BotRuleset::CoA)
+            {
+                p->GiveLevel(uint8(sConfigMgr->GetOption<uint32>("CoaBots.Training.DefaultLevel", 60)));
+                BotProgression::LearnAbilitiesFromBook(p);
+                BotTalentBuilds::ApplyBuildForLevel(p, p->GetLevel());
+            }
+            else if (ruleset == BotAI::BotRuleset::Reborn)
+            {
+                // Same normalization as the CoA classes: the default level, the spells of that level, the spec's talent build
+                // (the arena owns the bot, so the ordinary upkeep that picks talents and ammunition does not run) and a hunter's ammunition.
+                p->GiveLevel(uint8(sConfigMgr->GetOption<uint32>("CoaBots.Training.DefaultLevel", 60)));
+                BotSpawn::ApplyRebornBotSetup(p, p->GetLevel(), m.spec);
+                BotTalentBuilds::ApplyRebornBuild(p);
+                BotProgression::ProvisionAmmo(p);
+            }
             p->UpdateSkillsForLevel();
             m.level = p->GetLevel();
             for (auto const& [spellId, state] : p->GetSpellMap())

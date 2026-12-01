@@ -1,3 +1,4 @@
+#include "BotPerformance.h"
 /*
  * mod-coa-playerbots
  *
@@ -18,6 +19,8 @@
 #include <limits>
 #include <unordered_map>
 #include <vector>
+
+using namespace CoaDungeon;  // the scripted dungeon code, kept apart from mod-dungeon-clear
 
 namespace BotAI
 {
@@ -95,6 +98,11 @@ namespace BotAI
         float score = 100.0f;
         Group* group = bot->GetGroup();
 
+        // A boss that raises an endless stream of adds (Stratholme's Baron Rivendare: Raise Dead every ten seconds, six at a time) is the target of
+        // the fight, not the adds: a group that kills skeletons never kills him, and he resets when the fight drifts toward the hall.
+        if (DungeonRuntime::Enabled() && candidate->GetTypeId() == TYPEID_UNIT && candidate->GetEntry() == 10440)
+            score += 400.0f;
+
         if (group)
         {
             // Marked/leader target: the group leader already fighting exactly this unit is the
@@ -151,6 +159,7 @@ namespace BotAI
 
     Unit* TargetEvaluator::RefineTarget(Player* bot, Unit* currentTarget, float scanRange)
     {
+        CoaBotPerf::Scope profile(CoaBotPerf::Metric::TargetRefinement, CoaBotPerf::CombatProfileEnabled());
         if (!bot)
             return nullptr;
 

@@ -1,6 +1,11 @@
+#include "BotPerformance.h"
+#include "BotScheduling.h"
+#include "BotWorkBudget.h"
 #include "training/TrainingArenaManager.h"
 #include "engine/BotDebugLog.h"
 #include "BotMgr.h"
+#include "BotAddonChat.h"
+#include "BotProtectionPolicy.h"
 #include "BotGear.h"
 #include <algorithm>
 #include <array>
@@ -15,6 +20,8 @@
 #include "engine/ActionEvaluator.h"
 #include "BotSpawnRandom.h"
 #include "BotTalentBuilds.h"
+#include "engine/BotRuleset.h"
+#include "engine/SpellResolver.h"
 #include "BotZoneProgression.h"
 #include "WorldBrain.h"
 #include "world/encounters/WorldEncounterDirector.h"
@@ -55,6 +62,15 @@
 #include "World.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
+
+namespace
+{
+    // A client without the custom races patch crashes on a unit of race 12 or above; the world refuses them.
+    bool CustomRacesOff()
+    {
+        return !sConfigMgr->GetOption<bool>("CoACustomRaces.Enable", false);
+    }
+}
 
 namespace
 {
@@ -367,11 +383,12 @@ BotMgr* BotMgr::instance()
 
 WorldSession* BotMgr::FindBotSession(ObjectGuid::LowType charLowGuid) const
 {
-    for (WorldSession* session : _botSessions)
+    auto itr = _botSessionByLowGuid.find(charLowGuid);
+    if (itr != _botSessionByLowGuid.end())
     {
-        if (Player* bot = session->GetPlayer())
-            if (bot->GetGUID().GetCounter() == charLowGuid)
-                return session;
+        WorldSession* session = itr->second;
+        if (session && session->GetPlayer() && session->GetPlayer()->GetGUID().GetCounter() == charLowGuid)
+            return session;
     }
     return nullptr;
 }
@@ -432,6 +449,12 @@ void BotMgr::SpawnBot(ObjectGuid::LowType charLowGuid, ChatHandler* handler, std
         if (handler) handler->PSendSysMessage("BotMgr: login for guid {} is already pending.", charLowGuid);
         return;
     }
+    uint32 const benchmarkCap = sConfigMgr->GetOption<uint32>("CoaBots.Benchmark.MaxOnline", 0);
+    if (benchmarkCap && _botSessions.size() >= benchmarkCap)
+    {
+        if (handler) handler->SendSysMessage("Benchmark population cap reached");
+        return;
+    }
     if (ObjectAccessor::FindPlayer(playerGuid))
     {
         if (handler) handler->PSendSysMessage("BotMgr: guid {} is already online outside the companion manager.", charLowGuid);
@@ -478,6 +501,7 @@ void BotMgr::SpawnBot(ObjectGuid::LowType charLowGuid, ChatHandler* handler, std
     }
 
     _botSessions.push_back(botSession);
+    _botSessionByLowGuid[charLowGuid] = botSession;
     auto& callbacks = _pendingBotLogins[charLowGuid];
     if (onReady) callbacks.push_back(std::move(onReady));
 
@@ -503,7 +527,16 @@ void BotMgr::SpawnBot(ObjectGuid::LowType charLowGuid, ChatHandler* handler, std
                 // Ensure all newly spawned bots relocate to appropriate zones (fixes bots clustering at spawn points).
                 // This is called for all spawn paths; if onReady also relocates (e.g., ApplyFreshBotSetup),
                 // calling it twice is safe and idempotent.
-                BotZoneProgression::RelocateBot(bot, true /*force initial relocation*/);
+                bool const readback = sConfigMgr->GetOption<bool>("CoaBots.Benchmark.SuspendOnLogin", false);
+                if (readback)
+                {
+                    bot->SetGameMaster(true);
+                    bot->SetGMVisible(false);
+                    BotAI::SetSuspended(bot->GetGUID(), true);
+                }
+                else if (!sConfigMgr->GetOption<bool>("CoaBots.Benchmark.PreserveLoginPosition", false)
+                    && !IsProtectedBot(bot))
+                    BotZoneProgression::RelocateBot(bot, true /*force initial relocation*/);
 
                 for (auto& onReady : callbacks)
                     if (onReady) onReady(bot);
@@ -597,52 +630,11 @@ void BotMgr::EnsureBotBankRights(Player* bot, Guild* guild)
     if (!guild || !bot)
         return;
 
-    // If guild has no tabs yet, create initial tab 0 regardless of who's asking -- gating this on
-    // "only if the calling bot happens to be the Guild Master" meant a guild led by the real human
-    // player (the normal case) could never get its first tab from bot activity at all: every
-    // GuildDepositItem/GuildGather call would silently deposit 0 forever, with no error anywhere,
-    // until the human manually bought a tab in the real bank UI. Confirmed live 2026-09-29: a
-    // freshly bot-populated guild with a human leader had zero bank tabs and every one of 21
-    // guildgather orders "completed" by depositing nothing. BotMgr is a declared friend of Guild
-    // (see Guild.h) specifically so this self-heal can create the tab on any member's behalf.
-    if (guild->_GetPurchasedTabsSize() == 0)
-        guild->_CreateNewBankTab();
-
-    uint8 rankId = bot->GetRank();
-    Guild::RankInfo* rankInfo = guild->GetRankInfo(rankId);
-    if (!rankInfo)
-        return;
-
-    for (uint8 tabId = 0; tabId < guild->_GetPurchasedTabsSize(); ++tabId)
-    {
-        int8 currentRights = rankInfo->GetBankTabRights(tabId);
-        int32 currentSlots = rankInfo->GetBankTabSlotsPerDay(tabId);
-
-        bool needsUpdate = false;
-        uint8 newRights = currentRights;
-        uint32 newSlots = currentSlots > 0 ? uint32(currentSlots) : 50;
-
-        if ((currentRights & GUILD_BANK_RIGHT_DEPOSIT_ITEM) != GUILD_BANK_RIGHT_DEPOSIT_ITEM)
-        {
-            newRights |= GUILD_BANK_RIGHT_DEPOSIT_ITEM | GUILD_BANK_RIGHT_VIEW_TAB;
-            needsUpdate = true;
-        }
-
-        if (currentSlots == 0)
-        {
-            newSlots = 50;
-            needsUpdate = true;
-        }
-
-        if (needsUpdate)
-        {
-            GuildBankRightsAndSlots rightsAndSlots(tabId, newRights, newSlots);
-            rankInfo->SetBankTabSlotsAndRights(rightsAndSlots, true);
-        }
-    }
-
-    if (rankInfo->GetBankMoneyPerDay() == 0)
-        rankInfo->SetBankMoneyPerDay(50 * GOLD);
+    guild->EnsureFirstBankTab();
+    guild->EnsureRankBankRights(bot->GetRank(),
+        GUILD_BANK_RIGHT_DEPOSIT_ITEM | GUILD_BANK_RIGHT_VIEW_TAB,
+        50,
+        50 * GOLD);
 }
 
 void BotMgr::DoAcceptGuildInvite(WorldSession* session)
@@ -774,6 +766,70 @@ Player* BotMgr::FindBotPlayer(ObjectGuid::LowType charLowGuid) const
     return session ? session->GetPlayer() : nullptr;
 }
 
+bool BotMgr::IsProtectedBot(ObjectGuid::LowType charLowGuid) const
+{
+    if (!charLowGuid)
+        return true;
+
+    BotProtectionPolicy::ProtectionFacts facts;
+
+    ObjectGuid const guid = ObjectGuid::Create<HighGuid::Player>(charLowGuid);
+    if (Player* onlineBot = FindBotPlayer(charLowGuid))
+    {
+        facts.inGuild = onlineBot->GetGuildId() != 0;
+        facts.hasGuildInvite = onlineBot->GetGuildIdInvited() != 0;
+        facts.inOnlineGroupOrRaid = onlineBot->GetGroup() != nullptr;
+    }
+
+    facts.hasActiveOrder = (_guildGatherOrders.find(guid) != _guildGatherOrders.end())
+        || (_craftOrders.find(guid) != _craftOrders.end())
+        || (!BotEconomy::GoldOrderTask(const_cast<Player*>(FindBotPlayer(charLowGuid))).empty());
+
+    if (BotProtectionPolicy::IsProtected(facts))
+        return true;
+
+    if (QueryResult guildRes = CharacterDatabase.Query("SELECT 1 FROM guild_member WHERE guid = {} LIMIT 1", charLowGuid))
+        facts.inGuild = true;
+
+    if (!facts.inGuild)
+    {
+        if (QueryResult groupRes = CharacterDatabase.Query("SELECT 1 FROM group_member WHERE memberGuid = {} LIMIT 1", charLowGuid))
+            facts.inPersistedGroupOrRaid = true;
+    }
+
+    if (!facts.inGuild && !facts.inPersistedGroupOrRaid)
+    {
+        if (QueryResult friendRes = CharacterDatabase.Query(
+            "SELECT DISTINCT c.account FROM character_social cs "
+            "JOIN characters c ON c.guid = cs.guid "
+            "WHERE cs.friend = {} AND (cs.flags & 1) <> 0", charLowGuid))
+        {
+            std::string accountPrefix = sConfigMgr->GetOption<std::string>("CoaBots.RandomSpawn.AccountPrefix", "CoaBotHost");
+            do
+            {
+                uint32 ownerAccountId = (*friendRes)[0].Get<uint32>();
+                QueryResult botAcct = LoginDatabase.Query(
+                    "SELECT 1 FROM account WHERE id = {} AND id > 2 AND username LIKE '{}%' LIMIT 1",
+                    ownerAccountId, accountPrefix);
+                if (!botAcct)
+                {
+                    facts.hasIncomingPlayerFriend = true;
+                    break;
+                }
+            } while (friendRes->NextRow());
+        }
+    }
+
+    return BotProtectionPolicy::IsProtected(facts);
+}
+
+bool BotMgr::IsProtectedBot(Player const* bot) const
+{
+    if (!bot)
+        return true;
+    return IsProtectedBot(bot->GetGUID().GetCounter());
+}
+
 ObjectGuid::LowType BotMgr::FindEligibleOfflineBot(TeamId team, uint8 minLevel, uint8 maxLevel,
     std::unordered_set<ObjectGuid::LowType> const& excludedGuids) const
 {
@@ -791,7 +847,9 @@ ObjectGuid::LowType BotMgr::FindEligibleOfflineBot(TeamId team, uint8 minLevel, 
     idList.pop_back();
 
     std::string query = Acore::StringFormat(
-        "SELECT guid, race, level FROM characters WHERE account IN ({}) AND level BETWEEN {} AND {}",
+        "SELECT guid, race, level FROM characters c WHERE c.account IN ({}) AND c.level BETWEEN {} AND {} "
+        "AND NOT EXISTS (SELECT 1 FROM guild_member gm WHERE gm.guid = c.guid) "
+        "AND NOT EXISTS (SELECT 1 FROM group_member grm WHERE grm.memberGuid = c.guid)",
         idList, uint32(minLevel), uint32(maxLevel));
     QueryResult chars = CharacterDatabase.Query(query);
     if (!chars)
@@ -807,7 +865,13 @@ ObjectGuid::LowType BotMgr::FindEligibleOfflineBot(TeamId team, uint8 minLevel, 
         if (team != TEAM_NEUTRAL && Player::TeamIdForRace(race) != team)
             continue;
 
+        if (race > 11 && CustomRacesOff())
+            continue;
+
         if (excludedGuids.count(guid) || FindBotSession(guid))
+            continue;
+
+        if (IsProtectedBot(guid))
             continue;
 
         candidates.push_back(guid);
@@ -1080,7 +1144,7 @@ uint32 BotMgr::GuildDepositItem(ObjectGuid::LowType charLowGuid, uint32 itemEntr
 
     EnsureBotBankRights(bot, guild);
 
-    if (guild->_GetPurchasedTabsSize() == 0)
+    if (guild->GetPurchasedTabsSize() == 0)
     {
         if (handler)
             handler->PSendSysMessage("BotMgr: guild '{}' has no bank tabs.", guild->GetName());
@@ -1151,7 +1215,7 @@ uint32 BotMgr::GuildDepositItem(ObjectGuid::LowType charLowGuid, uint32 itemEntr
         // after tab 0 untouched just because tab 0 personally happens to be full. Stops at the
         // first tab that actually accepts it.
         bool moved = false;
-        for (uint8 tabId = 0; tabId < guild->_GetPurchasedTabsSize(); ++tabId)
+        for (uint8 tabId = 0; tabId < guild->GetPurchasedTabsSize(); ++tabId)
         {
             guild->SwapItemsWithInventory(bot, false, tabId, NULL_SLOT, foundBag, foundSlot, moveAmount);
 
@@ -1201,13 +1265,10 @@ std::unordered_map<uint32, uint32> BotMgr::GuildBankTradeGoods(uint32 guildId) c
     Guild* guild = sGuildMgr->GetGuildById(guildId);
     if (!guild)
         return counts;
-    for (uint8 tabId = 0; tabId < guild->_GetPurchasedTabsSize(); ++tabId)
+    for (uint8 tabId = 0; tabId < guild->GetPurchasedTabsSize(); ++tabId)
     {
-        Guild::BankTab const* tab = guild->GetBankTab(tabId);
-        if (!tab)
-            continue;
         for (uint8 slotId = 0; slotId < GUILD_BANK_MAX_SLOTS; ++slotId)
-            if (Item const* item = tab->GetItem(slotId))
+            if (Item const* item = guild->GetBankItem(tabId, slotId))
                 if (ItemTemplate const* proto = item->GetTemplate(); proto && proto->Class == ITEM_CLASS_TRADE_GOODS)
                     counts[item->GetEntry()] += item->GetCount();
     }
@@ -1245,15 +1306,11 @@ uint32 BotMgr::GuildWithdrawItem(ObjectGuid::LowType charLowGuid, uint32 itemEnt
     uint32 totalWithdrawn = 0;
     uint32 targetToWithdraw = (count == 0) ? 1 : count;
 
-    for (uint8 tabId = 0; tabId < guild->_GetPurchasedTabsSize() && totalWithdrawn < targetToWithdraw; ++tabId)
+    for (uint8 tabId = 0; tabId < guild->GetPurchasedTabsSize() && totalWithdrawn < targetToWithdraw; ++tabId)
     {
-        Guild::BankTab const* tab = guild->GetBankTab(tabId);
-        if (!tab)
-            continue;
-
         for (uint8 slotId = 0; slotId < GUILD_BANK_MAX_SLOTS && totalWithdrawn < targetToWithdraw; ++slotId)
         {
-            Item const* bankItem = tab->GetItem(slotId);
+            Item const* bankItem = guild->GetBankItem(tabId, slotId);
             if (!bankItem || bankItem->GetEntry() != itemEntry)
                 continue;
 
@@ -2095,7 +2152,9 @@ void BotMgr::DespawnBot(ObjectGuid::LowType charLowGuid, ChatHandler* handler)
     session->LogoutPlayer(true);
     delete session;
     _botSessions.erase(itr);
+    _botSessionByLowGuid.erase(charLowGuid);
     _aiWaitMs.erase(botGuid);
+    CoaBotScheduling::Forget(botGuid);
     // Also drop it from the pending-teleport-ack queue if it's there -- otherwise
     // the next Update() tick would call FinishPendingTeleport on a freed session.
     _pendingTeleportAck.erase(std::remove(_pendingTeleportAck.begin(), _pendingTeleportAck.end(), session), _pendingTeleportAck.end());
@@ -2120,6 +2179,7 @@ uint32 BotMgr::LogoutAllBots()
         ++saved;
     }
     _aiWaitMs.clear();
+    CoaBotScheduling::Clear();
     LOG_INFO("module.coa-playerbots", "BotMgr: saved and logged out {} companion(s) for shutdown.", saved);
     return saved;
 }
@@ -2135,6 +2195,45 @@ uint32 BotMgr::DespawnAllBots()
     for (ObjectGuid::LowType guid : onlineGuids)
         DespawnBot(guid, nullptr);
     return uint32(onlineGuids.size());
+}
+
+void BotMgr::PurgeCustomRaceBots(ChatHandler* handler)
+{
+    std::string accountPrefix = sConfigMgr->GetOption<std::string>("CoaBots.RandomSpawn.AccountPrefix", "CoaBotHost");
+    QueryResult accounts = LoginDatabase.Query("SELECT id FROM account WHERE id > 2 AND username LIKE '{}%'", accountPrefix);
+    if (!accounts)
+    {
+        if (handler)
+            handler->PSendSysMessage("BotMgr: deleted 0 custom race bot(s).");
+        return;
+    }
+    std::ostringstream accountIdList;
+    do
+    {
+        accountIdList << (*accounts)[0].Get<uint32>() << ",";
+    } while (accounts->NextRow());
+    std::string idList = accountIdList.str();
+    idList.pop_back();
+
+    QueryResult chars = CharacterDatabase.Query(
+        "SELECT guid, account FROM characters WHERE account IN ({}) AND race > 11", idList);
+    uint32 deleted = 0;
+    if (chars)
+    {
+        do
+        {
+            Field* fields = chars->Fetch();
+            ObjectGuid::LowType guid = fields[0].Get<uint32>();
+            uint32 accountId = fields[1].Get<uint32>();
+            if (FindBotSession(guid))
+                DespawnBot(guid, nullptr);
+            Player::DeleteFromDB(guid, accountId, true, true);
+            ++deleted;
+        } while (chars->NextRow());
+    }
+    LOG_INFO("module.coa-playerbots", "BotMgr: deleted {} custom race bot(s).", deleted);
+    if (handler)
+        handler->PSendSysMessage("BotMgr: deleted {} custom race bot(s).", deleted);
 }
 
 void BotMgr::PurgeAllBots(ChatHandler* handler)
@@ -2450,6 +2549,32 @@ void BotMgr::LearnSpecialization(ObjectGuid::LowType charLowGuid, uint32 specId,
     {
         if (handler)
             handler->PSendSysMessage("BotMgr: no active bot session for guid {}.", charLowGuid);
+        return;
+    }
+
+    // A Warcraft Reborn class has no CoA specialization to switch: its spec is a talent tree of the free-pick catalog. Setting the
+    // spec number and spending the points on that spec's build is the whole switch; the respec of the old build costs gold per
+    // talent, so a test bot is given enough first (this command is for GMs and test tooling).
+    if (BotAI::GetBotRuleset(bot) == BotAI::BotRuleset::Reborn)
+    {
+        uint8 const classId = bot->getClass();
+        uint32 const maxSpecs = (classId == CLASS_SHAMAN || classId == CLASS_WARLOCK || classId == CLASS_DRUID) ? 4 : 3;
+        if (specId < 1 || specId > maxSpecs)
+        {
+            if (handler)
+                handler->PSendSysMessage("BotMgr: specialization {} is not valid for bot '{}' (class {}, specs 1-{}).",
+                    specId, bot->GetName(), uint32(classId), maxSpecs);
+            return;
+        }
+        constexpr uint32 TEST_PURSE = 100000 * GOLD;
+        if (bot->GetMoney() < TEST_PURSE)
+            bot->SetMoney(TEST_PURSE);
+        BotSpawn::ApplyRebornBotSetup(bot, bot->GetLevel(), specId);
+        bool const built = BotTalentBuilds::ApplyRebornBuild(bot);
+        BotAI::SpellResolver::Invalidate(bot->GetGUID());
+        if (handler)
+            handler->PSendSysMessage("BotMgr: Reborn bot '{}' is now spec {} ({}); talent build {}.", bot->GetName(), specId,
+                BotAI::GetSpecName(classId, specId), built ? "applied" : "not applied yet (dead or in combat; the upkeep retries)");
         return;
     }
 
@@ -3221,16 +3346,18 @@ void BotMgr::DoRollPass(WorldSession* session, Roll* roll)
     session->HandleLootRoll(packet);
 }
 
-void BotMgr::QueueAllBotsForAutoLogin()
+uint32 BotMgr::QueueAllBotsForAutoLogin(uint32 maxCountOverride)
 {
     std::string accountPrefix = sConfigMgr->GetOption<std::string>("CoaBots.RandomSpawn.AccountPrefix", "CoaBotHost");
-    uint32 maxBots = sConfigMgr->GetOption<uint32>("CoaBots.AutoLogin.MaxCount", 800);
+    uint32 maxBots = maxCountOverride > 0
+        ? maxCountOverride
+        : sConfigMgr->GetOption<uint32>("CoaBots.AutoLogin.MaxCount", 800);
 
     QueryResult accounts = LoginDatabase.Query("SELECT id FROM account WHERE username LIKE '{}%'", accountPrefix);
     if (!accounts)
     {
         LOG_INFO("module.coa-playerbots", "BotMgr: auto-login found no bot-hosting accounts yet.");
-        return;
+        return 0;
     }
 
     std::ostringstream accountIds;
@@ -3246,12 +3373,15 @@ void BotMgr::QueueAllBotsForAutoLogin()
         "SELECT c.guid FROM characters c "
         "LEFT JOIN guild_member gm ON c.guid = gm.guid "
         "LEFT JOIN mod_coa_bot_guild_gather_orders go ON c.guid = go.bot_guid "
-        "WHERE c.account IN ({}) "
+        "WHERE c.account IN ({}){} "
         "ORDER BY (gm.guildid IS NOT NULL OR go.bot_guid IS NOT NULL) DESC, c.guid ASC",
-        idList
+        idList, CustomRacesOff() ? " AND c.race BETWEEN 1 AND 11" : ""
     );
     if (!chars)
-        return;
+        return 0;
+
+    std::unordered_set<ObjectGuid::LowType> alreadyQueued(
+        _pendingAutoLoginQueue.begin(), _pendingAutoLoginQueue.end());
 
     uint32 queued = 0;
     do
@@ -3260,9 +3390,10 @@ void BotMgr::QueueAllBotsForAutoLogin()
             break;
 
         ObjectGuid::LowType guid = (*chars)[0].Get<uint32>();
-        if (!FindBotSession(guid))
+        if (!FindBotSession(guid) && !alreadyQueued.count(guid))
         {
             _pendingAutoLoginQueue.push_back(guid);
+            alreadyQueued.insert(guid);
             ++queued;
         }
     } while (chars->NextRow());
@@ -3272,6 +3403,7 @@ void BotMgr::QueueAllBotsForAutoLogin()
     std::reverse(_pendingAutoLoginQueue.begin(), _pendingAutoLoginQueue.end());
 
     LOG_INFO("module.coa-playerbots", "BotMgr: queued {} bot(s) for gradual auto-login (cap: {}).", queued, maxBots);
+    return queued;
 }
 
 // A player who opens a trade window with a bot gets a bot that takes part: it opens its side, offers nothing and
@@ -3326,12 +3458,18 @@ void BotMgr::UpdateTrades(uint32 diff)
 
 void BotMgr::Update(uint32 diff)
 {
+    CoaBotPerf::Scope perfScope(CoaBotPerf::Metric::Manager);
     if (!BotsEnabled())
     {
         if (!_botSessions.empty() || !_pendingAutoLoginQueue.empty())
             DespawnAllBots();
         return;
     }
+
+    // Readback inspects loaded persistent state before durable gear orders or other maintenance
+    // can legitimately change it. Login query callbacks and map updates still run in the core.
+    static bool const benchmarkReadback = sConfigMgr->GetOption<bool>("CoaBots.Benchmark.SuspendOnLogin", false);
+    if (benchmarkReadback) return;
 
     static uint32 capCheckTimer = 0;
     capCheckTimer += diff;
@@ -3343,16 +3481,29 @@ void BotMgr::Update(uint32 diff)
                 break;
     }
     ProcessKillEvents();
-    BotGear::Update(diff);
+    {
+        CoaBotPerf::Scope scope(CoaBotPerf::Metric::ManagerGear);
+        BotGear::Update(diff);
+    }
 
     // Must run even with zero bots currently online (e.g. right after a fresh restart, before
     // anything has spawned yet) -- otherwise a `.botcmd spawnrandom` issued at that point would
     // queue a batch that never starts draining until some unrelated bot happens to log in.
-    BotSpawn::ProcessPendingRandomBotSpawns(diff);
-    BotSpawn::ProcessPendingLeveledBotSpawns(diff);
-    BotZoneProgression::ProcessPendingRelocations(diff);
-    WorldBrain::GlobalUpdate(diff);
-    WorldEncounterDirector::Update(diff);
+    {
+        CoaBotPerf::Scope scope(CoaBotPerf::Metric::ManagerPopulation);
+        BotSpawn::ProcessPendingRandomBotSpawns(diff);
+        BotSpawn::ProcessPendingLeveledBotSpawns(diff);
+        BotZoneProgression::ProcessPendingRelocations(diff);
+    }
+    {
+        CoaBotPerf::Scope scope(CoaBotPerf::Metric::ManagerWorld);
+        WorldBrain::GlobalUpdate(diff);
+    }
+    {
+        CoaBotPerf::Scope scope(CoaBotPerf::Metric::ManagerEncounters);
+        WorldEncounterDirector::Update(diff);
+    }
+    CoaBotPerf::Scope sessionMaintenance(CoaBotPerf::Metric::ManagerSessions);
 
     // See QueueAllBotsForAutoLogin -- gradual login for every known bot character, throttled the
     // same way SpawnRandomBots/SpawnLeveledBots throttle bulk creation (login itself is much
@@ -3507,6 +3658,8 @@ void BotMgr::Update(uint32 diff)
     // costs a fraction of the world thread (a thousand bots made this loop most of the tick). The time a bot waited
     // is handed to the AI as its `diff`, so every timer inside it keeps running at the right speed, and the first
     // decision of each bot is offset by its guid so they do not all think on the same tick.
+    BotAddonChat::ProcessPendingQueries();
+    sessionMaintenance.Stop();
     _aiConfigAgeMs += diff;
     if (_aiConfigAgeMs >= 10000)
     {
@@ -3516,27 +3669,61 @@ void BotMgr::Update(uint32 diff)
         _tradeEnabled = sConfigMgr->GetOption<bool>("CoaBots.Trade.Enable", true);
         _autoLootInGroup = sConfigMgr->GetOption<bool>("CoaBots.Loot.AutoLootInGroup", false);
     }
-    UpdateTrades(diff);
-    BotEconomy::Update(diff, _botSessions);
+    {
+        CoaBotPerf::Scope scope(CoaBotPerf::Metric::ManagerTrades);
+        UpdateTrades(diff);
+    }
+    {
+        CoaBotPerf::Scope scope(CoaBotPerf::Metric::Economy);
+        BotEconomy::Update(diff, _botSessions);
+    }
+    CoaBotPerf::Gauge("sessions", _botSessions.size());
     uint32 const combatIntervalMs = _aiCombatIntervalMs;
     uint32 const idleIntervalMs = _aiIdleIntervalMs;
-    for (WorldSession* session : _botSessions)
+    if (CoaBotScheduling::Enabled())
+        CoaBotScheduling::Update(_botSessions, [](Player* bot, uint32 elapsed) { BotAI::Update(bot, elapsed); });
+    else
     {
-        Player* bot = session->GetPlayer();
-        if (!bot)
-            continue;
+        struct ReadyUpdate
+        {
+            ObjectGuid guid;
+            uint32 elapsed, interval;
+            bool background;
+            CoaBotScheduling::WorkOrder workOrder;
+        };
+        std::vector<ReadyUpdate> ready;
+        for (WorldSession* session : _botSessions)
+        {
+            Player* bot = session->GetPlayer();
+            if (!bot)
+                continue;
 
-        uint32 const interval = (bot->IsInCombat() || bot->GetGroup() || bot->InBattleground()) ? combatIntervalMs : idleIntervalMs;
-        auto [waiting, isNew] = _aiWaitMs.try_emplace(bot->GetGUID(), 0u);
-        if (isNew && interval)
-            waiting->second = uint32(bot->GetGUID().GetCounter() * 37u) % interval;
-        waiting->second += diff;
-        if (waiting->second < interval)
-            continue;
+            uint32 const interval = (bot->IsInCombat() || bot->GetGroup() || bot->InBattleground()) ? combatIntervalMs : idleIntervalMs;
+            auto [waiting, isNew] = _aiWaitMs.try_emplace(bot->GetGUID(), 0u);
+            if (isNew && interval)
+                waiting->second = uint32(bot->GetGUID().GetCounter() * 37u) % interval;
+            waiting->second += diff;
+            if (waiting->second < interval)
+                continue;
 
-        uint32 const elapsed = waiting->second;
-        waiting->second = 0;
-        BotAI::Update(bot, elapsed);
+            uint32 const elapsed = waiting->second;
+            waiting->second = 0;
+            if (CoaBotScheduling::BudgetsEnabled())
+                ready.push_back({bot->GetGUID(), elapsed, interval, !bot->IsInCombat() && !CoaBotScheduling::Protected(bot),
+                                 CoaBotScheduling::PendingWorkOrder(bot->GetGUID())});
+            else BotAI::Update(bot, elapsed);
+        }
+        std::stable_sort(ready.begin(), ready.end(), [](ReadyUpdate const& a, ReadyUpdate const& b)
+        {
+            return std::tie(a.background, a.workOrder) < std::tie(b.background, b.workOrder);
+        });
+        for (auto const& update : ready)
+            if (Player* bot = ObjectAccessor::FindPlayer(update.guid))
+            {
+                if (!update.background) CoaBotScheduling::CancelWork(bot->GetGUID());
+                BotAI::Update(bot, update.elapsed);
+                CoaBotScheduling::DeferWorkFor(bot->GetGUID(), update.interval);
+            }
     }
 
     // Active guild gather orders: check if bot collected the requested item, deposit into guild bank
@@ -3616,7 +3803,7 @@ void BotMgr::Update(uint32 diff)
     for (WorldSession* session : _botSessions)
     {
         Player* bot = session->GetPlayer();
-        LOG_INFO("module.coa-playerbots", "BotMgr heartbeat: account {} -> {}",
+        LOG_DEBUG("module.coa-playerbots", "BotMgr heartbeat: account {} -> {}",
             session->GetAccountId(),
             bot ? (bot->IsInWorld() ? "in world" : "player exists, not in world") : "no player yet (login pending)");
     }

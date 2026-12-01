@@ -250,6 +250,8 @@ CoaBots.WorldBrain.Weight.TurnIn = 120
 CoaBots.WorldBrain.Weight.Accept = 55
 CoaBots.WorldBrain.Weight.AreaOccupancy = 12
 CoaBots.WorldBrain.Weight.TargetReserved = 200
+CoaBots.WorldBrain.Weight.ActiveQuestHysteresis = 18
+CoaBots.WorldBrain.Weight.CurrentAreaHysteresis = 15
 
 #
 #    CoaBots.AI.CombatIntervalMs
@@ -546,6 +548,7 @@ BotAI.DynamicEncounters.MinCityDistanceYards = 180
 BotAI.DynamicEncounters.PrepareTimeoutSec = 90
 BotAI.DynamicEncounters.ActiveTimeoutSec = 180
 BotAI.DynamicEncounters.ResolveTimeoutSec = 20
+BotAI.DynamicEncounters.Caravan.TimeoutSec = 300
 
 BotAI.DynamicEncounters.Narrator.Enable = 1
 BotAI.DynamicEncounters.Narrator.PlayerCooldownSec = 120

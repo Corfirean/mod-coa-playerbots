@@ -205,6 +205,7 @@ public:
     // ones with .botcmd spawnrandom or spawnleveled -- does not create any replacement bots
     // itself.
     void PurgeAllBots(ChatHandler* handler);
+    void PurgeCustomRaceBots(ChatHandler* handler);
 
     // Logs every online bot out and forgets the queued automatic logins, WITHOUT deleting anything: the bot characters
     // stay in the database and come back with the next auto-login or spawnbot. Returns how many were logged out.
@@ -432,6 +433,12 @@ public:
     ObjectGuid::LowType FindEligibleOfflineBot(TeamId team, uint8 minLevel = 0, uint8 maxLevel = 80,
         std::unordered_set<ObjectGuid::LowType> const& excludedGuids = {}) const;
 
+    // Unified protection predicate (PB-002): true if the bot is in a guild, has a guild invite,
+    // is in an online or persisted group/raid, is on a real player's friends list, or is executing
+    // an active player/guild order.
+    bool IsProtectedBot(ObjectGuid::LowType charLowGuid) const;
+    bool IsProtectedBot(Player const* bot) const;
+
     // Called every world tick via a WorldScript hook. Auto-accepts any
     // pending group invite and auto-rolls Greed on any pending loot roll for
     // every active bot (both checked every tick, not throttled — a human
@@ -555,6 +562,7 @@ private:
     void ProcessCraftOrders();
 
     std::vector<WorldSession*> _botSessions;
+    std::unordered_map<ObjectGuid::LowType, WorldSession*> _botSessionByLowGuid;
     // One detached login per GUID; concurrent callers share its completion.
     std::unordered_map<ObjectGuid::LowType, std::vector<std::function<void(Player*)>>> _pendingBotLogins;
     std::vector<WorldSession*> _pendingTeleportAck;
@@ -588,7 +596,7 @@ public:
     // throttled login BotMgr::Update already drains SpawnRandomBots/SpawnLeveledBots's queues
     // with. Also callable directly (e.g. from a GM command) to (re)populate the queue against an
     // already-running server without needing a restart.
-    void QueueAllBotsForAutoLogin();
+    uint32 QueueAllBotsForAutoLogin(uint32 maxCountOverride = 0);
     bool AutoLootInGroup() const { return _autoLootInGroup; }
 };
 

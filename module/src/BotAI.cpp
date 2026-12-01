@@ -1,3 +1,6 @@
+#include "BotPerformance.h"
+#include "BotScheduling.h"
+#include "BotWorkBudget.h"
 #include "training/TrainingArenaManager.h"
 #include "BotGear.h"
 /*
@@ -47,9 +50,14 @@
 #include "engine/DpsEngine.h"
 #include "engine/TankEngine.h"
 #include "engine/SpellResolver.h"
+#include "engine/BotRuleset.h"
+#include "AscensionFreepick.h"
+#include "Pet.h"
+#include "SpellAuraEffects.h"
 #include "engine/ActionEvaluator.h"
 #include "engine/SpecStrategyRegistry.h"
 #include "profiles/ProfileRegistry.h"
+#include "profiles/ProfileHelpers.h"
 #include "engine/CombatContext.h"
 #include "engine/CombatMovement.h"
 #include "engine/BotDebugLog.h"
@@ -66,6 +74,7 @@
 #include "engine/ThreatEvaluator.h"
 #include "ClassSpecRoles.h"
 #include "CombatManager.h"
+#include "StringFormat.h"
 #include "Config.h"
 #include "Bag.h"
 #include "CellImpl.h"
@@ -114,6 +123,7 @@
 #include "CharmInfo.h"
 #include "PetitionMgr.h"
 #include "Player.h"
+#include "InstanceScript.h"
 #include "PlayerScript.h"
 #include "QuestDef.h"
 #include "ScriptMgr.h"
@@ -135,6 +145,8 @@
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+
+using namespace CoaDungeon;  // the scripted dungeon code, kept apart from mod-dungeon-clear
 
 namespace
 {
@@ -309,8 +321,17 @@ struct BotAIState
     // gear-upgrade bag scan.
     uint32 nextProgressionCheckMs = 0;
 
+    // Warcraft Reborn bots spend their talent points through the core's free-pick build (BotTalentBuilds::ApplyRebornBuild),
+    // which needs a live bot out of combat. The level the build was last brought up to date for, and the wait before a retry.
+    uint8 rebornTalentLevel = 0;
+    uint32 rebornTalentRetryMs = 0;
+    uint32 nextImbueCheckMs = 0;   // rogue poisons and shaman weapon imbues (TryMaintainWeaponImbues)
+    uint32 nextTotemCheckMs = 0;   // shaman totems (TryMaintainTotems)
+    uint32 nextPartyBuffMs = 0;    // single-target buffs on the group (TryMaintainPartyBuffs)
+
     // The spell tools (totems, standards) are checked once, then again whenever the bot learns or forgets a spell
     // (BotProgression::SpellbookRevision counts those events; the size of the spellbook would miss a replaced spell).
+    uint32 nextFollowCheckAtMs = 0;
     bool toolsChecked = false;
     uint32 toolCheckRevision = 0;
 
@@ -842,8 +863,8 @@ KitWeaponDemand GetKitWeaponDemand(Player* bot)
 
 float WeaponKitFit(Player* bot, ItemTemplate const* proto)
 {
-    // Ascension classes only: the stock 1-11 classes are not built around these masks.
-    if (!bot || !proto || bot->getClass() < 12)
+    // Evaluates kit weapon fit across all realms (CoA, Reborn, Wildcard)
+    if (!bot || !proto || bot->getClass() < 1)
         return 0.0f;
     bool const isShield = proto->Class == ITEM_CLASS_ARMOR && proto->InventoryType == INVTYPE_SHIELD;
     if (proto->Class != ITEM_CLASS_WEAPON && !isShield)
@@ -895,7 +916,7 @@ float WeaponKitFit(Player* bot, ItemTemplate const* proto)
 
 bool KitGearMismatch(Player* bot)
 {
-    if (!bot || bot->getClass() < 12)
+    if (!bot || bot->getClass() < 1)
         return false;
     KitWeaponDemand const demand = GetKitWeaponDemand(bot);
     auto satisfied = [&](std::vector<uint32> const& masks, uint8 slot)
@@ -1431,12 +1452,15 @@ void TryAutoSignLeaderPetition(Player* bot)
 // bag scan and spellbook scan only run once every PROGRESSION_CHECK_INTERVAL_MS.
 void TryMaintainProgression(Player* bot, uint32 diff, BotAIState& state)
 {
-    if (state.nextProgressionCheckMs > diff)
+    CoaBotPerf::Scope perfScope(CoaBotPerf::Metric::Progression);
+    bool dirty = CoaBotScheduling::Enabled() && CoaBotScheduling::ConsumeMaintenance(bot->GetGUID());
+    if (!dirty && state.nextProgressionCheckMs > diff)
     {
         state.nextProgressionCheckMs -= diff;
         return;
     }
-    state.nextProgressionCheckMs = PROGRESSION_CHECK_INTERVAL_MS;
+    state.nextProgressionCheckMs = CoaBotScheduling::Enabled() ?
+        CoaBotScheduling::MaintenanceInterval(bot) : PROGRESSION_CHECK_INTERVAL_MS;
 
     EnsureBotHasMount(bot);
     if (!state.flightPathsGranted)
@@ -1451,6 +1475,8 @@ void TryMaintainProgression(Player* bot, uint32 diff, BotAIState& state)
         state.toolCheckRevision = spellbookRevision;
         BotProgression::GrantSpellTools(bot);
     }
+    // A hunter's ranged shots need ammunition (checked on every scan: it is used up while the bot fights).
+    BotProgression::ProvisionAmmo(bot);
     TryUpgradeGearOnce(bot, state.role);
     TryMaintainEquipment(bot, state.role, false);
     TryAutoSignLeaderPetition(bot);
@@ -1731,6 +1757,9 @@ public:
         if (!_me->IsValidAttackTarget(u))
             return false;
         if (IsIgnoredTarget(_me->GetGUID(), u->GetGUID()))
+            return false;
+        // Creatures a dungeon run must never go after (scripted never to die, encounter staging, endless respawns): dungeon/DcNeverTargetRegistry.h.
+        if (DungeonRuntime::Enabled() && u->GetMap() && u->GetMap()->IsDungeon() && DcNeverTargetRegistry::IsNeverTarget(u->GetMapId(), u->GetEntry(), u->GetPositionX(), u->GetPositionY()))
             return false;
         if (u->GetLevel() > _maxLevel)
             return false;
@@ -2035,9 +2064,9 @@ bool TryRestIfNeeded(Player* bot, uint32 diff, BotRole role, BotAIState& state)
         bot->SetStandState(UNIT_STAND_STATE_SIT);
         state.isResting = true;
 
-        if (needsHp && !bot->HasAura(433))
+        if (needsHp && !BotEconomy::HasRestAura(bot, true))
             BotEconomy::StartRestAura(bot, true);
-        if (needsMana && !bot->HasAura(431))
+        if (needsMana && !BotEconomy::HasRestAura(bot, false))
             BotEconomy::StartRestAura(bot, false);
 
         return true;
@@ -2049,15 +2078,14 @@ bool TryRestIfNeeded(Player* bot, uint32 diff, BotRole role, BotAIState& state)
     if (doneHp && doneMana)
     {
         bot->SetStandState(UNIT_STAND_STATE_STAND);
-        bot->RemoveAurasDueToSpell(433);
-        bot->RemoveAurasDueToSpell(431);
+        BotEconomy::StopRestAuras(bot);
         state.isResting = false;
         return false;
     }
 
-    if (hpPct < endHpPct && !bot->HasAura(433))
+    if (hpPct < endHpPct && !BotEconomy::HasRestAura(bot, true))
         BotEconomy::StartRestAura(bot, true);
-    if (usesMana && manaPct < endManaPct && !bot->HasAura(431))
+    if (usesMana && manaPct < endManaPct && !BotEconomy::HasRestAura(bot, false))
         BotEconomy::StartRestAura(bot, false);
 
     return true;
@@ -2171,6 +2199,7 @@ std::string AutoDungeonWaitReason(Player* tank, Group* group)
     float const hpLimit = st.waiting ? 90.0f : 70.0f;
 
     std::string reason;
+    Player* straggler = nullptr;
     for (GroupReference const* ref = group->GetFirstMember(); ref && reason.empty(); ref = ref->next())
     {
         Player* member = ref->GetSource();
@@ -2180,6 +2209,7 @@ std::string AutoDungeonWaitReason(Player* tank, Group* group)
         if (!member->IsAlive())
             reason = member->GetName() + " is dead and on the way back";
         else if (member->GetMap() != tank->GetMap() || tank->GetDistance(member) > farLimit)
+        {
             reason = member->GetName() + " is too far behind";
         else if (nexus && BotAI::GetRole(member->GetGUID()) == BotRole::Healer
             && !tank->IsWithinLOSInMap(member))
@@ -2305,6 +2335,8 @@ bool RunToTankIfTargeted(Player* bot)
 // bosses near a decision boundary and wedge the tank between competing routes. Released the
 // instant the committed boss stops being a candidate (cleared, or no longer present).
 std::unordered_map<ObjectGuid, uint64> _autoDungeonCommittedBoss;
+// The last reason TryAutoPullInInstance gave for a tank (for the training probe, which reads it without waiting for a log line).
+std::unordered_map<ObjectGuid, std::string> _autoDungeonLastNote;
 
 // Bosses a group could not get to, per group leader and spawn id: the game time (ms) until which the next-boss choice leaves them out. Without it
 // the choice went straight back to the same boss in encounter order and the group stood at the same dead end (soak test: Gnomeregan, Scholomance,
@@ -2668,6 +2700,7 @@ void TryAutoPullInInstance(Player* bot)
     auto note = [bot](char const* reason)
     {
         static std::unordered_map<ObjectGuid, std::pair<std::string, uint32>> last;
+        _autoDungeonLastNote[bot->GetGUID()] = reason;
         auto& entry = last[bot->GetGUID()];
         uint32 now = getMSTime();
         if (entry.first == reason && now - entry.second < 5000)
@@ -2679,12 +2712,22 @@ void TryAutoPullInInstance(Player* bot)
     Group* group = bot->GetGroup();
     if (!group)
         return;
+    bool const isPointRunnerTank = BotAI::GetRole(bot->GetGUID()) == BotRole::Tank;
 
     Player* leader = ObjectAccessor::FindPlayer(group->GetLeaderGUID());
     if (!leader)
         return note("group leader not found");
     if (leader->IsInCombat())
+    {
+        if (isPointRunnerTank && DungeonRuntime::Enabled())
+        {
+            Map* combatMap = bot->GetMap();
+            if (combatMap && (combatMap->IsDungeon() || combatMap->IsRaid()) && DungeonRuntime::AdvanceInCombat(bot, group))
+                return note("driving a wave event in combat");
+            BreakGroupStalemate(bot, group);
+        }
         return note("leader is in combat, waiting");
+    }
 
     Map* map = bot->GetMap();
     if (!map || (!map->IsDungeon() && !map->IsRaid()))
@@ -2698,7 +2741,8 @@ void TryAutoPullInInstance(Player* bot)
     if (!isPointRunner)
         return;
 
-    if (IsDungeonFullyCleared(map, leader))
+    bool const rosterDriven = DungeonRuntime::Enabled() && DungeonRuntime::HasRoster(map, bot);
+    if (rosterDriven ? DungeonRuntime::IsCleared(map, bot) : IsDungeonFullyCleared(map, leader))
     {
         note("every boss on this map counts as cleared");
         if (sBotMgr->IsAutoDungeonModeEnabled(leader->GetGUID()))
@@ -2756,6 +2800,74 @@ void TryAutoPullInInstance(Player* bot)
             }
         }
 
+        // Baron Rivendare (Stratholme): his SmartAI shuts the door of his room (spawn 35848, at 4033 -3365) the moment he is engaged, and whoever stands
+        // outside is locked out of the fight; he also resets when the fight drifts toward the hall. So the party is pulled from INSIDE the room, all
+        // of it: the tank walks in to the first yards behind the door (26 yd short of him, outside his own aggro), everybody follows, and only then
+        // is he pulled (60 s at most, so one member that cannot get in does not hold the run).
+        if (DungeonRuntime::Enabled() && target->GetTypeId() == TYPEID_UNIT && target->GetEntry() == 10440 && bot->GetMapId() == 329)
+        {
+            constexpr float STAGE_X = 4033.0f, STAGE_Y = -3354.0f, STAGE_Z = 115.5f;
+            constexpr float INSIDE_Y = -3363.0f;  // the door line is at -3365: a member has to be two yards past it
+            static std::unordered_map<ObjectGuid, uint32> baronGatherSince;
+            static std::unordered_map<ObjectGuid, uint32> baronReleasedUntil;
+            uint32& since = baronGatherSince[bot->GetGUID()];
+            uint32& released = baronReleasedUntil[bot->GetGUID()];
+            bool allInside = bot->GetPositionY() > INSIDE_Y || (released && int32(released - now) > 0);
+            for (GroupReference const* ref = group->GetFirstMember(); ref && allInside; ref = ref->next())
+                if (Player* member = ref->GetSource(); member && member != bot && member->IsAlive() && member->GetMapId() == bot->GetMapId() &&
+                    (member->GetPositionY() <= INSIDE_Y || member->GetDistance(bot) > 14.0f))
+                    allInside = false;
+            if (!allInside && since && now - since >= 60000)
+                released = now + 180000;  // waited long enough: pull, and do not wait again for three minutes
+            if (!allInside && !(released && int32(released - now) > 0) && (!since || now - since < 60000))
+            {
+                if (!since)
+                    since = now;
+                // Ten seconds at the door and still not all in (the hall behind keeps sending skeletons at the stragglers): the party is put in the
+                // room, on the staging point, the way a summon does it.
+                if (now - since > 10000 && bot->GetExactDist2d(STAGE_X, STAGE_Y) < 40.0f)
+                {
+                    LOG_INFO("module.coa-playerbots", "AutoDungeon: tank '{}' and the group are moved into Baron's room.", bot->GetName());
+                    for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
+                        if (Player* member = ref->GetSource(); member && member->IsAlive() && member->IsInWorld() && member->GetMapId() == bot->GetMapId())
+                            member->NearTeleportTo(STAGE_X + frand(-2.5f, 2.5f), STAGE_Y + frand(-1.5f, 1.5f), STAGE_Z, member->GetOrientation());
+                    since = now - 5000;
+                    return;
+                }
+                // The tank goes well in, so that the members trailing it stand inside too.
+                if (bot->GetPositionY() < STAGE_Y - 2.0f && bot->GetExactDist(STAGE_X, STAGE_Y, STAGE_Z) > 3.0f)
+                    BotMovement::MoveTo(bot, MoveOwner::AutoDungeon, STAGE_X, STAGE_Y, STAGE_Z);
+                else
+                    BotMovement::ForceReleaseOwner(bot, MoveOwner::AutoDungeon);
+                note("gathering the group inside Baron's room");
+                return;
+            }
+            since = 0;
+        }
+
+        // Baron Rivendare (Stratholme) shuts the door of his room behind the party at the pull and resets when the fight drifts out of it.
+        // Loken (Halls of Lightning) shocks everybody for more the FARTHER they stand from him (Pulsing Shockwave), from the moment he is pulled: a
+        // group that trails the tank by sixty yards dies on the way up while the tank fights. He is not pulled until everybody is at the tank
+        // (45 s at most, so one member that cannot get there does not hold the run).
+        if (DungeonRuntime::Enabled() && target->GetTypeId() == TYPEID_UNIT && target->GetEntry() == 28923)
+        {
+            static std::unordered_map<ObjectGuid, uint32> gatherSince;
+            uint32& since = gatherSince[bot->GetGUID()];
+            bool allClose = true;
+            for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
+                if (Player* member = ref->GetSource(); member && member != bot && member->IsAlive() && member->GetMapId() == bot->GetMapId() && member->GetDistance(bot) > 12.0f)
+                    allClose = false;
+            if (!allClose && (!since || now - since < 45000))
+            {
+                if (!since)
+                    since = now;
+                BotMovement::ForceReleaseOwner(bot, MoveOwner::AutoDungeon);
+                note("gathering the group before Loken");
+                return;
+            }
+            since = 0;
+        }
+
         // 3. Evaluate group pull readiness
         BotAI::PullReadinessInfo pullInfo = BotAI::SpecStrategyRegistry::EvaluateGroupPullReadiness(bot, group);
         if (!pullInfo.IsReady())
@@ -2785,7 +2897,14 @@ void TryAutoPullInInstance(Player* bot)
         return;
     }
 
-    // 2. Head toward the next uncleared dungeon encounter boss, in real encounter order where
+    // 2. The roster-driven path: scripted events, objectives, wings, room clears (dungeon/DungeonRuntime.cpp).
+    if (rosterDriven)
+    {
+        DungeonRuntime::Advance(bot, group, note);
+        return;
+    }
+
+    // 2b. Fallback for a map without a roster: head toward the next uncleared dungeon encounter boss, in real encounter order where
     // that data exists (BotDungeonEncounters, backed by the same DungeonEncounter/DBC data the
     // client tracks), falling back to nearest-distance only for a boss with no encounter row at
     // all (a plain CREATURE_FLAG_EXTRA_DUNGEON_BOSS flag with nothing formally tracked).
@@ -3671,6 +3790,13 @@ void ClearActiveFollow(Player* bot)
 
 void ResumeFollowingLeader(Player* bot, BotAIState& state)
 {
+    CoaBotPerf::Scope perfScope(CoaBotPerf::Metric::Follow);
+    if (CoaBotScheduling::Enabled())
+    {
+        uint32 now = getMSTime();
+        if (state.nextFollowCheckAtMs && int32(now - state.nextFollowCheckAtMs) < 0) return;
+        state.nextFollowCheckAtMs = now + 200;
+    }
     // Suppress follow movement while a mount attempt is pending or the bot is actively casting
     // a non-melee spell (such as a 1.5s mount cast). Issuing movement while casting immediately
     // aborts the spell cast.
@@ -3887,8 +4013,336 @@ uint32 FindSpiritBeastEntry()
     return cached;
 }
 
+// Hunters and warlocks fight with a pet and nothing else ever gave a stock-class bot one: the hunter has none tamed (the
+// 20-second taming channel on a wild beast is not something a bot arranges), and the warlock never summons a demon (the general
+// buff upkeep only picks group auras). A warlock summons its demon (Voidwalker, else Imp); a hunter gets a wolf the way a GM
+// tames one (Player::CreatePet, saved as its current pet), and later calls it back or revives it. The attack command the combat
+// code issues to any pet does the rest.
+// A hunter's pet earns talent points (one at level 20, one more every 4 levels); a player spends them in the pet window. The plan is in
+// RebornPetTalents.inc (generated by tools/reborn_talent_planner/pet_talents.py): each point goes through Player::LearnPetTalent, the
+// call the window's request ends in, which checks the rows, prerequisites and the pet's family and ignores what it refuses.
+void SpendPetTalentPoints(Player* bot, Pet* pet)
+{
+    struct RebornPetPick
+    {
+        uint32 talent;
+        uint32 rankIndex;
+    };
+#include "RebornPetTalents.inc"
+    for (RebornPetPick const& pick : REBORN_PET_PICKS)
+    {
+        if (!pet->GetFreeTalentPoints())
+            return;
+        bot->LearnPetTalent(pet->GetGUID(), pick.talent, pick.rankIndex);
+    }
+}
+
+void TryMaintainStockPet(Player* bot, uint32 diff, BotAIState& state)
+{
+    constexpr uint32 SPELL_SUMMON_IMP = 688;
+    constexpr uint32 SPELL_SUMMON_VOIDWALKER = 697;
+    constexpr uint32 SPELL_CALL_PET = 883;
+    constexpr uint32 SPELL_REVIVE_PET = 982;
+    constexpr uint32 SPELL_TAME_BEAST_STOCK = 1515;
+    constexpr uint32 WARLOCK_DARK_APOTHEOSIS_SPEC = 4;   // a tank that fights in a form: no demon
+    constexpr uint8 ATTEMPTS_BEFORE_BACKOFF = 4;
+
+    if (state.nextPetCheckMs > diff)
+    {
+        state.nextPetCheckMs -= diff;
+        return;
+    }
+    state.nextPetCheckMs = 5000;
+    if (!bot->IsAlive() || bot->IsInFlight() || bot->IsMounted() || bot->IsInCombat() || bot->IsNonMeleeSpellCast(false))
+        return;
+
+    if (Pet* pet = bot->GetPet())
+    {
+        state.petAttempts = 0;
+        if (pet->GetReactState() == REACT_PASSIVE)
+            pet->SetReactState(REACT_DEFENSIVE);
+        if (bot->getClass() == CLASS_HUNTER && pet->GetFreeTalentPoints())
+            SpendPetTalentPoints(bot, pet);
+        return;
+    }
+
+    // Four tries in a row, then a longer wait: a bot that cannot summon should not spend a global cooldown every five seconds.
+    if (state.petAttempts >= ATTEMPTS_BEFORE_BACKOFF)
+    {
+        state.petAttempts = 0;
+        state.nextPetCheckMs = 60000;
+        return;
+    }
+    ++state.petAttempts;
+
+    if (bot->getClass() == CLASS_WARLOCK)
+    {
+        if (bot->GetPlayerSetting("core.ascension_active_spec", 0).value == WARLOCK_DARK_APOTHEOSIS_SPEC)
+            return;
+        // The stock Voidwalker needs nothing; its Reborn twin needs an item, so a failed cast falls back to the Imp.
+        uint32 const wanted = state.petAttempts <= 2 ? SPELL_SUMMON_VOIDWALKER : SPELL_SUMMON_IMP;
+        // The stock spell when the bot knows it: the Reborn twin (what the resolver prefers) wants an item, and the bot learns both.
+        uint32 spellId = bot->HasSpell(wanted) ? wanted : BotAI::SpellResolver::ResolveCastSpell(bot, wanted);
+        if (!spellId)
+            spellId = bot->HasSpell(SPELL_SUMMON_IMP) ? SPELL_SUMMON_IMP : BotAI::SpellResolver::ResolveCastSpell(bot, SPELL_SUMMON_IMP);
+        if (!spellId)
+            return;
+        SpellCastResult const result = bot->CastSpell(bot, spellId, false);
+        LOG_DEBUG(BotAI::BotDebugLog::LoggerName(bot->GetGUID()), "BotAI: warlock '{}' summons its demon (spell {}, result {}).",
+            bot->GetName(), spellId, uint32(result));
+        return;
+    }
+
+    if (bot->getClass() == CLASS_HUNTER && bot->GetLevel() >= 10)
+    {
+        if (bot->IsExistPet())
+        {
+            // A pet that is stabled or dead: call it, and when that fails (dead) revive it on the next try.
+            uint32 const spellId = BotAI::SpellResolver::ResolveCastSpell(bot, state.petAttempts % 2 ? SPELL_CALL_PET : SPELL_REVIVE_PET);
+            if (spellId)
+                bot->CastSpell(bot, spellId, false);
+            return;
+        }
+        if (uint32 entry = FindSpiritBeastEntry())
+            if (Pet* pet = bot->CreatePet(entry, SPELL_TAME_BEAST_STOCK))
+                pet->SetReactState(REACT_DEFENSIVE);
+    }
+}
+
+// Rogue poisons and shaman weapon imbues are spells whose target is an item (the weapon), so the usual cast on a unit cannot
+// apply them: a profile entry for one never worked. This puts the spell on the weapon the way the client does (a cast with an
+// item target), when the weapon has none or it is nearly gone. A rogue coats the main hand with Deadly Poison and the off hand
+// with Instant Poison (the other one while a poison is not learned yet); a shaman imbues by spec.
+uint32 HighestKnownRank(Player* bot, uint32 firstRank, uint32 maxRanks)
+{
+    for (uint32 rank = maxRanks; rank > 0; --rank)
+        if (bot->HasSpell(firstRank + rank - 1))
+            return firstRank + rank - 1;
+    return 0;
+}
+
+bool ApplyWeaponEnchantSpell(Player* bot, uint32 spellId, uint8 slot)
+{
+    SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
+    Item* weapon = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+    if (!info || !weapon || weapon->GetTemplate()->Class != ITEM_CLASS_WEAPON || bot->GetGlobalCooldownMgr().HasGlobalCooldown(info))
+        return false;
+    // Already imbued with time left (a temporary enchantment lasts 30 minutes to an hour; renew when under five).
+    if (weapon->GetEnchantmentId(TEMP_ENCHANTMENT_SLOT) && weapon->GetEnchantmentDuration(TEMP_ENCHANTMENT_SLOT) > 5 * MINUTE * IN_MILLISECONDS)
+        return false;
+    Spell* spell = new Spell(bot, info, TRIGGERED_NONE);
+    SpellCastTargets targets;
+    targets.SetItemTarget(weapon);
+    SpellCastResult const result = spell->prepare(&targets);
+    LOG_DEBUG(BotAI::BotDebugLog::LoggerName(bot->GetGUID()), "BotAI: '{}' puts spell {} on its {} (result {}).",
+        bot->GetName(), spellId, slot == EQUIPMENT_SLOT_MAINHAND ? "main hand" : "off hand", uint32(result));
+    return result == SPELL_CAST_OK;
+}
+
+void TryMaintainWeaponImbues(Player* bot, uint32 diff, BotAIState& state)
+{
+    uint8 const cls = bot->getClass();
+    if (cls != CLASS_ROGUE && cls != CLASS_SHAMAN)
+        return;
+    if (state.nextImbueCheckMs > diff)
+    {
+        state.nextImbueCheckMs -= diff;
+        return;
+    }
+    state.nextImbueCheckMs = 15000;
+    if (!bot->IsAlive() || bot->IsInFlight() || bot->IsMounted() || bot->IsInCombat() || bot->IsNonMeleeSpellCast(false))
+        return;
+    uint32 const spec = bot->GetPlayerSetting("core.ascension_active_spec", 0).value;
+
+    // A choice per hand, best first; the first one the bot knows is used.
+    std::vector<uint32> mainHand, offHand;
+    if (cls == CLASS_ROGUE)
+    {
+        // Reborn poisons have consecutive rank ids from these first ranks (Instant 2060001.., Deadly 2060011.., Wound 2060021..).
+        uint32 const deadly = HighestKnownRank(bot, 2060011, 9);
+        uint32 const instant = HighestKnownRank(bot, 2060001, 9);
+        uint32 const crippling = bot->HasSpell(2060031) ? 2060031 : 0;
+        for (uint32 id : { deadly, instant, crippling })
+            if (id)
+                mainHand.push_back(id);
+        for (uint32 id : { instant, deadly, crippling })
+            if (id)
+                offHand.push_back(id);
+    }
+    else
+    {
+        auto known = [&](uint32 first) { return BotAI::SpellResolver::ResolveCastSpell(bot, first); };
+        uint32 const rockbiter = known(8017), flametongue = known(8024), windfury = known(8232), earthliving = known(51730);
+        if (spec == 2)          // Enhancement: Windfury on the main hand, Flametongue on the off hand
+        {
+            for (uint32 id : { windfury, flametongue, rockbiter })
+                if (id) mainHand.push_back(id);
+            for (uint32 id : { flametongue, windfury, rockbiter })
+                if (id) offHand.push_back(id);
+        }
+        else if (spec == 3)     // Restoration
+        {
+            for (uint32 id : { earthliving, flametongue, rockbiter })
+                if (id) mainHand.push_back(id);
+        }
+        else if (spec == 4)     // the tank
+        {
+            for (uint32 id : { rockbiter, flametongue })
+                if (id) mainHand.push_back(id);
+        }
+        else                    // Elemental
+        {
+            for (uint32 id : { flametongue, rockbiter })
+                if (id) mainHand.push_back(id);
+        }
+    }
+
+    if (!mainHand.empty() && ApplyWeaponEnchantSpell(bot, mainHand.front(), EQUIPMENT_SLOT_MAINHAND))
+        return;
+    if (!offHand.empty() && bot->CanDualWield())
+        ApplyWeaponEnchantSpell(bot, offHand.front(), EQUIPMENT_SLOT_OFFHAND);
+}
+
+// A shaman keeps one totem of each element down: a profile entry cannot, because a totem is a summon that stands in a slot of its own
+// and has to be dropped again when the shaman has moved far from it. The first totem of each list the bot knows is used; a slot that
+// holds a live totem within its range is left alone. Not while moving (a shaman that follows its leader would drop one every few steps).
+uint32 TotemSlotOf(SpellInfo const* info)
+{
+    if (!info)
+        return 0;
+    for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+        if (info->Effects[i].Effect == SPELL_EFFECT_SUMMON)
+            if (SummonPropertiesEntry const* properties = sSummonPropertiesStore.LookupEntry(info->Effects[i].MiscValueB))
+                if (properties->Slot >= SUMMON_SLOT_TOTEM_FIRE && properties->Slot < SUMMON_SLOT_TOTEM_FIRE + 4)
+                    return properties->Slot;
+    return 0;
+}
+
+void TryMaintainTotems(Player* bot, uint32 diff, BotAIState& state)
+{
+    if (bot->getClass() != CLASS_SHAMAN)
+        return;
+    if (state.nextTotemCheckMs > diff)
+    {
+        state.nextTotemCheckMs -= diff;
+        return;
+    }
+    state.nextTotemCheckMs = 3000;
+    if (!bot->IsAlive() || bot->IsInFlight() || bot->IsMounted() || bot->isMoving() || bot->IsNonMeleeSpellCast(false))
+        return;
+
+    uint32 const spec = bot->GetPlayerSetting("core.ascension_active_spec", 0).value;
+    // Stock first ranks: Strength of Earth 8075 / Stoneskin 8071, Windfury 8512 / Wrath of Air 3738, Flametongue 8227 / Searing 3599,
+    // Mana Spring 5675 / Healing Stream 5394.
+    std::vector<std::vector<uint32>> wanted;
+    if (spec == 1)
+        wanted = { { 8075, 8071 }, { 3738 }, { 3599, 8227 }, { 5675, 5394 } };         // Elemental
+    else if (spec == 3)
+        wanted = { { 8075, 8071 }, { 3738 }, { 8227 }, { 5675, 5394 } };               // Restoration
+    else
+        wanted = { { 8075, 8071 }, { 8512, 3738 }, { 8227, 3599 }, { 5675, 5394 } };   // Enhancement and the tank
+
+    for (std::vector<uint32> const& choices : wanted)
+    {
+        uint32 spellId = 0;
+        for (uint32 first : choices)
+            if ((spellId = BotAI::SpellResolver::ResolveCastSpell(bot, first)))
+                break;
+        SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
+        uint32 const slot = TotemSlotOf(info);
+        if (!slot)
+            continue;
+        if (Creature* totem = bot->GetMap()->GetCreature(bot->m_SummonSlot[slot]))
+            if (totem->IsAlive() && bot->GetDistance(totem) <= 30.0f)
+                continue;
+        if (bot->GetGlobalCooldownMgr().HasGlobalCooldown(info))
+            return;
+        SpellCastResult const result = bot->CastSpell(bot, spellId, false);
+        LOG_DEBUG(BotAI::BotDebugLog::LoggerName(bot->GetGUID()), "BotAI: shaman '{}' drops totem {} (slot {}, result {}).",
+            bot->GetName(), spellId, slot, uint32(result));
+        return;     // one totem per check; the next slot follows on the next one
+    }
+}
+
+// Single-target buffs (Mark of the Wild, Power Word: Fortitude, Divine Spirit, Arcane Intellect, the paladin's blessings) land on an
+// ally, not on a group by an area aura, so the general buff upkeep (which only picks group auras) never cast them. The druid, priest,
+// mage and paladin put theirs on every living group member in reach, and on themselves, when it is missing: one cast per check, out
+// of combat and standing still. A buff counts as present when the member has any rank of it or its group version.
+void TryMaintainPartyBuffs(Player* bot, uint32 diff, BotAIState& state)
+{
+    uint8 const cls = bot->getClass();
+    if (cls != CLASS_DRUID && cls != CLASS_PRIEST && cls != CLASS_MAGE && cls != CLASS_PALADIN)
+        return;
+    if (state.nextPartyBuffMs > diff)
+    {
+        state.nextPartyBuffMs -= diff;
+        return;
+    }
+    state.nextPartyBuffMs = 6000;
+    if (!bot->IsAlive() || bot->IsInFlight() || bot->IsMounted() || bot->IsInCombat() || bot->isMoving() || bot->IsNonMeleeSpellCast(false))
+        return;
+
+    std::vector<Player*> members = { bot };
+    if (Group const* group = bot->GetGroup())
+        for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
+            if (Player* member = ref->GetSource(); member && member != bot && member->IsAlive() && member->IsInWorld() &&
+                member->GetMap() == bot->GetMap() && bot->IsWithinDistInMap(member, 28.0f) && bot->IsWithinLOSInMap(member))
+                members.push_back(member);
+
+    for (Player* member : members)
+    {
+        bool const usesMana = member->getPowerType() == POWER_MANA;
+        // {spell to cast (first rank), is any of these already up}
+        std::vector<std::pair<uint32, bool>> wanted;
+        if (cls == CLASS_DRUID)
+            wanted.push_back({ 1126, BotAI::HasAuraOfAny(member, { 1126, 21849 }) });
+        else if (cls == CLASS_PRIEST)
+        {
+            wanted.push_back({ 1243, BotAI::HasAuraOfAny(member, { 1243, 21562 }) });
+            if (usesMana)
+                wanted.push_back({ 14752, BotAI::HasAuraOfAny(member, { 14752, 27681 }) });
+        }
+        else if (cls == CLASS_MAGE)
+        {
+            if (usesMana)
+                wanted.push_back({ 1459, BotAI::HasAuraOfAny(member, { 1459, 23028 }) });
+        }
+        else    // paladin: one blessing, Kings for a tank, Wisdom for mana users, Might for the rest; the next best when it is not learned
+        {
+            bool const up = BotAI::HasAuraOfAny(member, { 19740, 19742, 20217, 20911, 25782, 25894, 25898 });
+            bool const tank = BotAI::GetRole(member->GetGUID()) == BotRole::Tank;
+            std::vector<uint32> const order = tank ? std::vector<uint32>{ 20217, 19740, 19742 } :
+                usesMana ? std::vector<uint32>{ 19742, 20217, 19740 } : std::vector<uint32>{ 19740, 20217, 19742 };
+            for (uint32 first : order)
+                wanted.push_back({ first, up });
+        }
+        for (auto const& [first, present] : wanted)
+        {
+            if (present)
+                continue;   // already up (for a paladin the whole list shares one answer)
+            uint32 const spellId = BotAI::SpellResolver::ResolveCastSpell(bot, first);
+            if (!spellId)
+                continue;
+            SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
+            if (!info || bot->GetGlobalCooldownMgr().HasGlobalCooldown(info))
+                return;
+            SpellCastResult const result = bot->CastSpell(member, spellId, false);
+            LOG_DEBUG(BotAI::BotDebugLog::LoggerName(bot->GetGUID()), "BotAI: '{}' buffs '{}' with spell {} (result {}).",
+                bot->GetName(), member->GetName(), spellId, uint32(result));
+            return;         // one cast per check
+        }
+    }
+}
+
 void TryMaintainClassPet(Player* bot, uint32 diff, BotAIState& state)
 {
+    if (bot->getClass() == CLASS_WARLOCK || bot->getClass() == CLASS_HUNTER)
+    {
+        if (BotAI::IsStockClass(bot->getClass()))
+            TryMaintainStockPet(bot, diff, state);
+        return;
+    }
+
     constexpr uint32 SPELL_SPIRIT_BEAST_MASTER = 92148;
     constexpr uint32 SPELL_CALL_ANIMAL_SPIRIT = 574302;
     constexpr uint32 SPELL_TAME_BEAST = 574304;
@@ -4054,6 +4508,7 @@ void TryMaintainBuff(Player* bot, uint32 diff, BotAIState& state)
 // specifically to the party leader.
 Unit* FindGroupCombatTarget(Player* bot, Group* group)
 {
+    CoaBotPerf::Scope perfScope(CoaBotPerf::Metric::TargetScan);
     if (!group)
         return nullptr;
 
@@ -4210,6 +4665,7 @@ WorldPersona MakeWorldPersona(Player* bot, BotAIState& state)
 // one of them runs per tick, the one the brain chose.
 void UpdateSoloWorld(Player* bot, uint32 diff, BotAIState& state)
 {
+    CoaBotPerf::Scope perfScope(CoaBotPerf::Metric::SoloWorld);
     // Active guild gather order: travel to target area and gather the requested resource
     BotMgr::GuildGatherOrder const* gatherOrder = sBotMgr->GetGuildGatherOrder(bot->GetGUID());
     if (gatherOrder && gatherOrder->remainingCount > 0)
@@ -4419,6 +4875,7 @@ Unit* PrioritizeNexusTender(Player* bot, Unit* current, BotRole role)
 
 void UpdateOffensive(Player* bot, uint32 diff, BotRole combatRole, BotRole profileRole, BotAIState& state)
 {
+    CoaBotPerf::Scope perfScope(CoaBotPerf::Metric::Offensive);
     bool groupedFollower = bot->GetGroup() && !WorldParties::IsLeader(bot->GetGUID());
     if (bot->IsInCombat() || groupedFollower || state.manualCommand == BotManualCommand::Stay)
     {
@@ -4814,6 +5271,9 @@ void UpdateOffensive(Player* bot, uint32 diff, BotRole combatRole, BotRole profi
         profileRole == BotRole::Dps)
         engageProfile.preferredDist = 20.0f;
     float preferredDist = engageProfile.preferredDist;
+    // A boss that hurts more the FARTHER a player stands from him (Loken's Pulsing Shockwave): everybody fights on him, casters and healers too.
+    if (DungeonRuntime::Enabled() && target->GetTypeId() == TYPEID_UNIT && target->GetEntry() == 28923)
+        preferredDist = std::min(preferredDist, 8.0f);
     float distance = bot->GetDistance(target);
 
     // Positioning is handled once, up front, independent of whatever ends up castable this
@@ -4841,6 +5301,10 @@ void UpdateOffensive(Player* bot, uint32 diff, BotRole combatRole, BotRole profi
     // Boss avoidance (frontal cleaves, point-blank AoE / whirlwind)
     if (!advancingPastFrayers && BotAvoidance::TryAvoidBossTelegraphedAttacks(bot, target))
         return;
+
+    // Release completed hazard/telegraph Avoidance claim once out of danger so Combat can resume
+    if (!state.flee.fleeing && BotMovement::CurrentOwner(bot) == MoveOwner::Avoidance && !bot->isMoving())
+        BotMovement::ForceReleaseOwner(bot, MoveOwner::Avoidance);
 
     // CC protection policy (item 6, Phase 2 fixup): damaging a target under breakable crowd
     // control -- even via auto-attack -- breaks it. TargetEvaluator's own scoring already tries
@@ -5122,6 +5586,7 @@ void UpdateOffensive(Player* bot, uint32 diff, BotRole combatRole, BotRole profi
 
 void UpdateHealer(Player* bot, uint32 diff, BotAIState& state)
 {
+    CoaBotPerf::Scope perfScope(CoaBotPerf::Metric::Healer);
     if (!bot || !bot->IsAlive() || !bot->IsInWorld())
         return;
 
@@ -5967,6 +6432,22 @@ void DungeonProgress(Map* map, Player* leader, uint32& total, uint32& done)
     total = done = 0;
     if (!map || !leader)
         return;
+    if (DungeonRuntime::Enabled())
+    {
+        // The roster knows the wing the group is in; bosses and objectives together are what the run has to get through (a dungeon whose
+        // encounters are all events, like the Culling of Stratholme, has no boss row at all).
+        // Same rule as the run's own "cleared" test (DungeonRoster::Remaining): an anchor left out on purpose (Maraudon's Rotgrip) or whose gate creature
+        // already stands (an objective that turned into its boss) is not part of the clear, so a finished run reads N/N.
+        for (DungeonBossInfo const& anchor : DungeonRoster::Full(map, leader))
+            if (!anchor.skipByDesign)
+                ++total;
+        if (total)
+        {
+            uint32 const left = uint32(DungeonRoster::Remaining(map, leader, ObjectGuid::Empty).size());
+            done = total > left ? total - left : 0;
+            return;
+        }
+    }
     for (auto const& [spawnId, data] : sObjectMgr->GetAllCreatureData())
     {
         if (data.mapid != map->GetId())
@@ -5996,11 +6477,55 @@ std::string DebugState(Player* bot)
         " gen=" + std::to_string(int(bot->GetMotionMaster()->GetCurrentMovementGeneratorType())) +
         " cmb=" + std::to_string(bot->IsInCombat()) + " cast=" + std::to_string(bot->IsNonMeleeSpellCast(false)) +
         " stand=" + std::to_string(int(bot->getStandState())) + " mnt=" + std::to_string(bot->IsMounted());
+    if (auto note = _autoDungeonLastNote.find(bot->GetGUID()); note != _autoDungeonLastNote.end())
+        out += " note='" + note->second + "'";
+    if (Group* group = bot->GetGroup(); group && bot->GetMap() && (bot->GetMap()->IsDungeon() || bot->GetMap()->IsRaid()))
+        out += " " + DungeonRuntime::Describe(bot, group);
+    // The nearest live creatures and why the pull scan would take them or not (a boss the tank stands next to and never attacks).
+    if (bot->GetMap() && (bot->GetMap()->IsDungeon() || bot->GetMap()->IsRaid()))
+    {
+        std::list<Creature*> closeBy;
+        bot->GetDeadCreatureListInGrid(closeBy, 60.0f, false);
+        closeBy.remove_if([bot](Creature* c) { return !c || !c->IsAlive(); });
+        closeBy.sort([bot](Creature* a, Creature* b) { return bot->GetExactDist(a) < bot->GetExactDist(b); });
+        uint32 shown = 0;
+        for (Creature* c : closeBy)
+        {
+            if (shown++ >= 4)
+                break;
+            out += " | near '" + c->GetName() + "'(" + std::to_string(c->GetEntry()) + ") d=" + std::to_string(int(bot->GetExactDist(c))) +
+                " valid=" + std::to_string(bot->IsValidAttackTarget(c)) + " ign=" + std::to_string(IsIgnoredTarget(bot->GetGUID(), c->GetGUID())) +
+                " never=" + std::to_string(DcNeverTargetRegistry::IsNeverTarget(c->GetMapId(), c->GetEntry(), c->GetPositionX(), c->GetPositionY())) +
+                " los=" + std::to_string(bot->IsWithinLOSInMap(c)) + " uf=" + std::to_string(c->GetUInt32Value(UNIT_FIELD_FLAGS)) +
+                " cmb=" + std::to_string(c->IsInCombat()) + " evade=" + std::to_string(c->IsInEvadeMode()) + " z=" + std::to_string(int(c->GetPositionZ())) +
+                " mv=" + std::to_string(c->isMoving()) + " npcf=" + std::to_string(c->GetUInt32Value(UNIT_NPC_FLAGS));
+        }
+    }
+    // Who keeps a bot in combat, and what hurts it: combat references, attackers and harmful auras.
+    if (bot->IsInCombat())
+    {
+        out += " | combat with:";
+        uint32 listed = 0;
+        for (auto const& pair : bot->GetCombatManager().GetPvECombatRefs())
+            if (Unit* other = pair.second->GetOther(bot); other && listed++ < 6)
+                out += " '" + other->GetName() + "'(" + std::to_string(other->GetEntry()) + ")" + (other->IsAlive() ? "" : "dead");
+        out += " attackers=" + std::to_string(bot->getAttackers().size()) + " victim=" + (bot->GetVictim() ? bot->GetVictim()->GetName() : std::string("-"));
+        out += " auras:";
+        uint32 shownAuras = 0;
+        for (auto const& pair : bot->GetAppliedAuras())
+        {
+            Aura const* aura = pair.second->GetBase();
+            if (aura && !pair.second->IsPositive() && shownAuras++ < 6)
+                out += " " + std::to_string(aura->GetId()) + (aura->GetCaster() ? "<" + aura->GetCaster()->GetName() + ">" : std::string());
+        }
+    }
     return out;
 }
 
 void Update(Player* bot, uint32 diff)
 {
+    CoaBotPerf::Scope perfScope(CoaBotPerf::Metric::AI);
+    if (bot) CoaBotPerf::MarkDispatch(bot->GetGUID().GetRawValue());
     if (!bot || !bot->IsInWorld())
         return;
     if (!bot->InBattleground())
@@ -6021,6 +6546,8 @@ void Update(Player* bot, uint32 diff)
         if (!CoaTraining::Running(bot->GetGUID()) || !bot->IsAlive()) return;
         BotMovement::Update(bot, diff);
         TryMaintainClassPet(bot, diff, state);
+        TryMaintainWeaponImbues(bot, diff, state);
+        TryMaintainTotems(bot, diff, state);
         state.role = GetRoleForClassSpec(bot->getClass(), bot->GetPlayerSetting("core.ascension_active_spec", 0).value);
         if (state.role == BotRole::Healer) UpdateHealer(bot, diff, state);
         else if (state.role == BotRole::Support) UpdateSupport(bot, diff, state);
@@ -6035,6 +6562,53 @@ void Update(Player* bot, uint32 diff)
 
     BotMovement::Update(bot, diff);
 
+    // "In combat" with nobody: a dungeon creature that cannot be attacked (Utgarde Pinnacle's Flame Breath Triggers, flagged not attackable, hostile
+    // and aggressive) keeps the whole party in combat for as long as it is near, and a tank in combat never goes on with the run. When nobody of the
+    // group has a victim or an attacker for ten seconds, the combat is ended; a creature that really fights the group is not affected.
+    // A bot that drops far below where it stood a moment ago has fallen through the floor or off a ledge: log where, and what drove it.
+    if (DungeonRuntime::Enabled() && bot->GetMap() && (bot->GetMap()->IsDungeon() || bot->GetMap()->IsRaid()))
+    {
+        static std::unordered_map<ObjectGuid, std::pair<uint32, float>> zSamples;
+        uint32 const sampleNow = getMSTime();
+        auto& sample = zSamples[bot->GetGUID()];
+        if (sampleNow - sample.first >= 1000)
+        {
+            if (sample.first && sampleNow - sample.first < 4000 && sample.second - bot->GetPositionZ() > 25.0f)
+                LOG_WARN("module.coa-playerbots.dungeon", "Fall: '{}' went from z {:.0f} to z {:.0f} within {} ms at ({:.0f}, {:.0f}), owner {}, mode {}, in combat {}, falling {}.", bot->GetName(),
+                    sample.second, bot->GetPositionZ(), sampleNow - sample.first, bot->GetPositionX(), bot->GetPositionY(), int(BotMovement::CurrentOwner(bot)),
+                    int(BotMovement::CurrentMode(bot)), bot->IsInCombat() ? 1 : 0, bot->IsFalling() ? 1 : 0);
+            if (sample.first && sampleNow - sample.first < 4000 && sample.second - bot->GetPositionZ() > 25.0f)
+                if (Group* fallGroup = bot->GetGroup())
+                    DungeonRuntime::NoteFall(fallGroup);
+            sample = { sampleNow, bot->GetPositionZ() };
+        }
+    }
+
+    // Skadi's gauntlet (data 2 of Utgarde Pinnacle in progress) is the exception: the party's combat with Skadi and his adds is what keeps the
+    // encounter alive, and ending it makes him evade and reset the whole fight.
+    bool const skadiRunning = bot->GetMapId() == 575 && bot->GetInstanceScript() && bot->GetInstanceScript()->GetData(2) == IN_PROGRESS;
+    if (DungeonRuntime::Enabled() && !skadiRunning && bot->IsInCombat() && !bot->GetVictim() && bot->getAttackers().empty() && bot->GetMap() && (bot->GetMap()->IsDungeon() || bot->GetMap()->IsRaid()))
+    {
+        static std::unordered_map<ObjectGuid, uint32> idleCombatSince;
+        uint32& since = idleCombatSince[bot->GetGUID()];
+        bool fighting = false;
+        if (Group* staleGroup = bot->GetGroup())
+            for (GroupReference const* ref = staleGroup->GetFirstMember(); ref && !fighting; ref = ref->next())
+                if (Player* member = ref->GetSource(); member && member->IsAlive() && member->GetMapId() == bot->GetMapId() &&
+                    (member->GetVictim() || !member->getAttackers().empty()))
+                    fighting = true;
+        uint32 const nowMs = getMSTime();
+        if (fighting)
+            since = 0;
+        else if (!since)
+            since = nowMs;
+        else if (nowMs - since > 10000)
+        {
+            since = 0;
+            bot->GetCombatManager().EndAllPvECombat();
+        }
+    }
+
     uint8 currentLevel = bot->GetLevel();
     if (state.lastLevel == 0)
     {
@@ -6045,12 +6619,16 @@ void Update(Player* bot, uint32 diff)
         // fixed once per login, through the same throttled queue the gear repair command uses.
         if (BotSpawn::NeedsGearRefit(bot))
             BotGear::Queue(bot);
+        // A Reborn bot made before the extra trainer abilities (demons, pet spells, poisons, stances) were handed out lacks them.
+        if (BotSpawn::LearnRebornExtraSpells(bot))
+            SpellResolver::Invalidate(bot->GetGUID());
         // Bots made before potions were handed out have none; this tops the bags up once per login (it gives nothing to a bot that has them).
         BotProgression::ProvisionPotions(bot, 5);
     }
     else if (currentLevel > state.lastLevel)
     {
         state.lastLevel = currentLevel;
+        state.nextProgressionCheckMs = 0;
         // Abilities first: this realm hands them out through the Book of Ascension rather than on
         // level-up, and a talent pick can depend on an ability the book only just taught.
         BotProgression::OnLevelUp(bot, currentLevel);
@@ -6084,6 +6662,25 @@ void Update(Player* bot, uint32 diff)
     state.ghostDurationMs = 0;
     state.ghostMoveFailMs = 0;
     state.ghostHoldMs = 0;
+
+    // Reborn talents: a build per spec from level 10, brought up to the bot's level at login (for a bot made without
+    // talents) and after every level-up. A bot in combat or just revived tries again a little later.
+    if (state.rebornTalentLevel != currentLevel)
+    {
+        if (state.rebornTalentRetryMs > diff)
+            state.rebornTalentRetryMs -= diff;
+        else
+        {
+            state.rebornTalentRetryMs = 0;
+            if (BotTalentBuilds::ApplyRebornBuild(bot))
+            {
+                state.rebornTalentLevel = currentLevel;
+                SpellResolver::Invalidate(bot->GetGUID());
+            }
+            else
+                state.rebornTalentRetryMs = 20000;
+        }
+    }
     if (state.wasDead)
     {
         state.wasDead = false;
@@ -6119,6 +6716,9 @@ void Update(Player* bot, uint32 diff)
     TryMaintainProgression(bot, diff, state);
 
     TryMaintainClassPet(bot, diff, state);
+    TryMaintainWeaponImbues(bot, diff, state);
+    TryMaintainTotems(bot, diff, state);
+    TryMaintainPartyBuffs(bot, diff, state);
 
     // Checked every tick, not throttled -- mounting is something the player expects to see
     // react immediately, and this is cheap (a couple of aura/state lookups, no scans). Safe to
@@ -6209,6 +6809,7 @@ void Forget(ObjectGuid botGuid)
     SpecStrategyRegistry::ForgetBot(botGuid);
     BotBattlegroundAI::Forget(botGuid);
     BotMovement::Forget(botGuid);
+    BotEconomy::Forget(botGuid);
     BotWorldBehavior::Forget(botGuid);
     WorldBrain::Forget(botGuid);
 }
@@ -6335,6 +6936,170 @@ void ReportProfile(Player* bot, ChatHandler* handler)
     handler->PSendSysMessage("  current solo intent: {} ({} sec remaining).", IntentName(state.soloIntent),
         state.soloIntentRemainingMs / IN_MILLISECONDS);
     handler->PSendSysMessage("  {}.", BotWorldBehavior::Describe(bot->GetGUID()));
+}
+
+// Read-only diagnostic for "this bot does not use its abilities": which ruleset the module thinks
+// it is on, which combat profile the bot gets, and for every ability of that profile whether the
+// bot's spellbook resolves it (stock id or the Reborn +1100000 twin) and whether the current
+// shapeshift/stance form would block it. Ends with the bot's real known spells so a profile that
+// is written against the wrong ids is visible at once.
+void ReportAbilities(Player* bot, ChatHandler* handler)
+{
+    if (!bot || !handler)
+        return;
+
+    constexpr uint32 REBORN_TWIN_OFFSET = 1100000;
+    auto rulesetName = [](BotRuleset ruleset) -> char const*
+    {
+        return ruleset == BotRuleset::Reborn ? "Reborn" : ruleset == BotRuleset::Wildcard ? "Wildcard" : "CoA";
+    };
+
+    uint8 const classId = bot->getClass();
+    uint32 const specId = bot->GetPlayerSetting("core.ascension_active_spec", 0).value;
+    BotRole const role = GetRole(bot->GetGUID());
+    char const* roleStr = role == BotRole::Tank ? "Tank" : role == BotRole::Healer ? "Healer" : role == BotRole::Support ? "Support" : "DPS";
+
+    handler->PSendSysMessage("Abilities of '{}': class {}, level {}, spec {}, role {}, shapeshift form {}.",
+        bot->GetName(), uint32(classId), uint32(bot->GetLevel()), specId, roleStr, uint32(bot->GetShapeshiftForm()));
+    handler->PSendSysMessage("  ruleset: server={} bot={} (RealmID={}, CoA.ClassModel='{}', GameModes.Realm='{}').",
+        rulesetName(GetServerRuleset()), rulesetName(GetBotRuleset(bot)),
+        sConfigMgr->GetOption<uint32>("RealmID", 1),
+        sConfigMgr->GetOption<std::string>("CoA.ClassModel", "coa"),
+        sConfigMgr->GetOption<std::string>("CoAChallenges.GameModes.Realm", ""));
+    if (specId == 0)
+        handler->SendSysMessage("  WARNING: spec is 0 -- no combat profile can match, the bot falls back to the legacy rotation.");
+
+    CombatProfile const* profile = ProfileRegistry::FindProfile(classId, specId, role);
+    if (!profile && role == BotRole::Support)
+        profile = ProfileRegistry::FindProfile(classId, specId, BotRole::Dps);
+
+    auto formBlocks = [&](SpellInfo const* info) -> bool
+    {
+        for (AuraEffect const* effect : bot->GetAuraEffectsByType(SPELL_AURA_MOD_IGNORE_SHAPESHIFT))
+            if (effect->IsAffectedOnSpell(info))
+                return false;
+        return info->CheckShapeshift(bot->GetShapeshiftForm()) != SPELL_CAST_OK;
+    };
+
+    if (!profile)
+    {
+        handler->SendSysMessage("  NO combat profile for this class/spec/role: the bot uses the generic legacy rotation.");
+    }
+    else
+    {
+        uint32 resolvedCount = 0;
+        uint32 blockedByForm = 0;
+        uint32 viaTwin = 0;
+        handler->PSendSysMessage("  profile '{}': {} abilities (spec {}).", profile->profileName, profile->abilities.size(), profile->specId);
+        for (AbilityDescriptor const& ability : profile->abilities)
+        {
+            uint32 const root = ability.rootSpellId;
+            uint32 const resolved = SpellResolver::ResolveSpell(bot, root);
+            if (!resolved)
+            {
+                uint32 const twin = root >= REBORN_TWIN_OFFSET ? root - REBORN_TWIN_OFFSET : root + REBORN_TWIN_OFFSET;
+                handler->PSendSysMessage("  [NOT KNOWN] {} root {}: HasSpell(root)={} HasSpell(twin {})={} SpellInfo(root)={} SpellInfo(twin)={}",
+                    ability.name, root, bot->HasSpell(root), twin, bot->HasSpell(twin),
+                    sSpellMgr->GetSpellInfo(root) != nullptr, sSpellMgr->GetSpellInfo(twin) != nullptr);
+                continue;
+            }
+
+            ++resolvedCount;
+            uint32 const effective = SpellResolver::EffectiveSpell(bot, resolved);
+            SpellInfo const* info = sSpellMgr->GetSpellInfo(effective);
+            bool const isTwin = (resolved >= REBORN_TWIN_OFFSET) != (root >= REBORN_TWIN_OFFSET);
+            if (isTwin)
+                ++viaTwin;
+            std::string notes;
+            if (!info)
+                notes += " no-SpellInfo";
+            else
+            {
+                if (info->IsPassive())
+                    notes += " passive";
+                if (formBlocks(info))
+                {
+                    notes += " BLOCKED-BY-FORM";
+                    ++blockedByForm;
+                }
+                if (bot->HasSpellCooldown(effective))
+                    notes += " on-cooldown";
+            }
+            handler->PSendSysMessage("  [ok] {} root {} -> {}{}{}", ability.name, root, resolved,
+                isTwin ? " (twin)" : "", notes);
+        }
+        handler->PSendSysMessage("  => {}/{} profile abilities resolved ({} via Reborn twin, {} blocked by current form).",
+            resolvedCount, profile->abilities.size(), viaTwin, blockedByForm);
+        if (resolvedCount == 0)
+            handler->SendSysMessage("  => the bot knows NONE of the profile's abilities: it cannot use any of them.");
+    }
+
+    uint32 active = 0;
+    uint32 nonPassive = 0;
+    uint32 twinRange = 0;
+    std::vector<std::string> names;
+    for (auto const& [spellId, playerSpell] : bot->GetSpellMap())
+    {
+        if (!playerSpell || playerSpell->State == PLAYERSPELL_REMOVED || !playerSpell->Active)
+            continue;
+        ++active;
+        if (spellId >= REBORN_TWIN_OFFSET)
+            ++twinRange;
+        SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
+        if (!info || info->IsPassive())
+            continue;
+        ++nonPassive;
+        if (names.size() < 48)
+            names.push_back(Acore::StringFormat("{}({})", spellId, info->SpellName[0] ? info->SpellName[0] : "?"));
+    }
+    handler->PSendSysMessage("  spellbook: {} active spells, {} usable (non-passive), {} with id >= {}.",
+        active, nonPassive, twinRange, REBORN_TWIN_OFFSET);
+    uint32 talentRanks = 0;
+    if (AscensionFreepick::HasFreepickBuild(bot))
+        for (auto const& known : AscensionFreepick::KnownEntries(bot))
+            talentRanks += known.Rank;
+    Pet* pet = bot->GetPet();
+    handler->PSendSysMessage("  talent ranks picked: {} (free-pick build); pet: {}.", talentRanks,
+        pet ? Acore::StringFormat("{} (level {}, {} talent points unspent)", pet->GetName(), uint32(pet->GetLevel()), pet->GetFreeTalentPoints()) :
+            std::string("none"));
+
+    // Gear and consumables the combat depends on: slots filled, the average item level, a hunter's ammunition, weapon imbues or poisons.
+    uint32 filled = 0;
+    uint32 itemLevelSum = 0;
+    for (uint8 slot : { EQUIPMENT_SLOT_HEAD, EQUIPMENT_SLOT_NECK, EQUIPMENT_SLOT_SHOULDERS, EQUIPMENT_SLOT_CHEST, EQUIPMENT_SLOT_WAIST,
+        EQUIPMENT_SLOT_LEGS, EQUIPMENT_SLOT_FEET, EQUIPMENT_SLOT_WRISTS, EQUIPMENT_SLOT_HANDS, EQUIPMENT_SLOT_FINGER1, EQUIPMENT_SLOT_FINGER2,
+        EQUIPMENT_SLOT_TRINKET1, EQUIPMENT_SLOT_TRINKET2, EQUIPMENT_SLOT_BACK, EQUIPMENT_SLOT_MAINHAND, EQUIPMENT_SLOT_OFFHAND,
+        EQUIPMENT_SLOT_RANGED })
+        if (Item const* item = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+        {
+            ++filled;
+            itemLevelSum += item->GetTemplate()->ItemLevel;
+        }
+    std::string extras;
+    if (bot->getClass() == CLASS_HUNTER)
+    {
+        uint32 const ammo = bot->GetUInt32Value(PLAYER_AMMO_ID);
+        extras += Acore::StringFormat(", ammo {} x{}", ammo, ammo ? bot->GetItemCount(ammo) : 0u);
+    }
+    if (bot->getClass() == CLASS_ROGUE || bot->getClass() == CLASS_SHAMAN)
+        for (uint8 slot : { EQUIPMENT_SLOT_MAINHAND, EQUIPMENT_SLOT_OFFHAND })
+            if (Item const* weapon = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+                extras += Acore::StringFormat(", {} imbue {}", slot == EQUIPMENT_SLOT_MAINHAND ? "main" : "off",
+                    weapon->GetEnchantmentId(TEMP_ENCHANTMENT_SLOT) ? Acore::StringFormat("{} ({}s left)", weapon->GetEnchantmentId(TEMP_ENCHANTMENT_SLOT),
+                        weapon->GetEnchantmentDuration(TEMP_ENCHANTMENT_SLOT) / IN_MILLISECONDS) : std::string("none"));
+    handler->PSendSysMessage("  gear: {}/17 slots filled, average item level {}{}.", filled, filled ? itemLevelSum / filled : 0u, extras);
+    std::string line;
+    for (std::string const& name : names)
+    {
+        if (line.size() + name.size() > 200)
+        {
+            handler->PSendSysMessage("   {}", line);
+            line.clear();
+        }
+        line += " " + name;
+    }
+    if (!line.empty())
+        handler->PSendSysMessage("   {}", line);
 }
 
 void ReportResources(Player* bot, ChatHandler* handler)
@@ -6524,7 +7289,10 @@ void ClearRoleOverride(ObjectGuid botGuid)
 
 void SetManualCommand(ObjectGuid botGuid, BotManualCommand command, ObjectGuid pullTarget)
 {
+    CoaBotPerf::MarkCommand(botGuid.GetRawValue());
+    CoaBotScheduling::Notify(botGuid);
     BotAIState& state = states[botGuid];
+    state.nextFollowCheckAtMs = 0;
     state.manualCommand = command;
     state.pullTargetGuid = (command == BotManualCommand::Pull) ? pullTarget : ObjectGuid::Empty;
 

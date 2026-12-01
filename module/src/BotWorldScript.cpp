@@ -1,10 +1,17 @@
 #include "training/TrainingArenaManager.h"
 #include "BotAI.h"
+#include "BotPerformance.h"
+#include "BotCheckpoint.h"
+#include "BotBenchmarkDriver.h"
+#include "BotScheduling.h"
+#include "BotWorkBudget.h"
 #include "BotMgr.h"
+#include "BotScaling.h"
 #include "BotTalentBuilds.h"
 #include "BotWorldBehavior.h"
 #include "WorldBrain.h"
 #include "DangerMap.h"
+#include "dialogue/BotDialogueManager.h"
 #include "world/encounters/WorldEncounterDirector.h"
 #include "Config.h"
 #include "Creature.h"
@@ -15,7 +22,13 @@
 #include "PlayerScript.h"
 #include "ScriptMgr.h"
 #include "WorldScript.h"
+#include "WorldSession.h"
 #include "engine/SpecStrategyRegistry.h"
+#include "engine/SpellResolver.h"
+#include "engine/CombatUtility.h"
+#include "engine/BotRuleset.h"
+#include "BotSpawnRandom.h"
+#include "BotProgression.h"
 
 class coa_playerbots_worldscript : public WorldScript
 {
@@ -24,8 +37,11 @@ public:
 
     void OnUpdate(uint32 diff) override
     {
+        CoaBotScheduling::BeginBudgetFrame();
+        CoaBotPerf::Tick();
         CoaTraining::Update(diff);
         sBotMgr->Update(diff);
+        CoaBotBenchmark::Update(diff);
     }
 
     // Called by the world server's main function as soon as the world loop has ended, while the databases are still
@@ -35,10 +51,13 @@ public:
     void OnShutdown() override
     {
         CoaTraining::Shutdown();
-        if (!sBotMgr->BotsEnabled())
-            return;
-        WorldEncounterDirector::ResetAll();
-        sBotMgr->LogoutAllBots();
+        if (sBotMgr->BotsEnabled())
+        {
+            WorldEncounterDirector::ResetAll();
+            CoaBotPerf::WriteCheckpoint();
+            sBotMgr->LogoutAllBots();
+        }
+        CoaBotPerf::Shutdown();
     }
 
     // User-requested standing behavior: every known bot character logs itself back in on
@@ -47,6 +66,15 @@ public:
     // dev/test session can still boot clean (no bots) when that's what's actually wanted.
     void OnStartup() override
     {
+        CoaBotPerf::Configure();
+        BotAI::SpellResolver::SetRankLookupOptimization(sConfigMgr->GetOption<bool>("CoaBots.Spells.OptimizeRankLookup", false));
+        BotAI::CombatUtility::SetLazyCleanseScan(sConfigMgr->GetOption<bool>("CoaBots.Spells.LazyCleanseScan", false));
+        BotAI::SpellResolver::SetLearnedRankCache(sConfigMgr->GetOption<bool>("CoaBots.Spells.CacheLearnedRanks", false));
+        BotAI::SpellResolver::SetPreferRebornTwins(sConfigMgr->GetOption<bool>("CoaBots.Spells.PreferRebornTwins", true) &&
+            BotAI::GetServerRuleset() == BotAI::BotRuleset::Reborn);
+        CoaBotScheduling::Configure();
+        CoaBotScheduling::ConfigureBudgets();
+        CoaBotBenchmark::Configure();
         CoaTraining::Initialize();
         if (!sBotMgr->BotsEnabled())
             return;
@@ -59,6 +87,7 @@ public:
         // Quest knowledge base, objective handlers' config: built once, after the world loaded.
         WorldBrain::Initialize();
         DangerMap::Initialize();
+        sBotDialogueMgr.Initialize(sConfigMgr->GetOption<std::string>("CoaBots.Dialogue.DataDir", ""));
         WorldEncounterDirector::LoadConfig();
 
         if (sConfigMgr->GetOption<bool>("CoaBots.AutoLoginOnStartup", false))
@@ -69,7 +98,36 @@ public:
 class coa_playerbots_playerscript : public PlayerScript
 {
 public:
-    coa_playerbots_playerscript() : PlayerScript("coa_playerbots_playerscript", { PLAYERHOOK_ON_REWARD_KILL_REWARDER, PLAYERHOOK_ON_LOGOUT, PLAYERHOOK_ON_PLAYER_KILLED_BY_CREATURE, PLAYERHOOK_ON_PLAYER_JUST_DIED }) { }
+    coa_playerbots_playerscript() : PlayerScript("coa_playerbots_playerscript", { PLAYERHOOK_ON_REWARD_KILL_REWARDER, PLAYERHOOK_ON_LOGOUT, PLAYERHOOK_ON_PLAYER_KILLED_BY_CREATURE, PLAYERHOOK_ON_PLAYER_JUST_DIED, PLAYERHOOK_ON_LOOT_ITEM, PLAYERHOOK_ON_LEARN_SPELL, PLAYERHOOK_ON_LEVEL_CHANGED }) { }
+
+    void OnPlayerLootItem(Player* player, Item*, uint32 count, ObjectGuid lootGuid) override
+    {
+        if (player && player->GetSession() && player->GetSession()->IsBot())
+        {
+            CoaBotScheduling::Notify(player->GetGUID(), true);
+            CoaBotPerf::Increment(lootGuid.IsGameObject() ? "gathered_items" : "looted_items", count);
+        }
+    }
+
+    void OnPlayerLearnSpell(Player* player, uint32) override
+    {
+        if (player && player->GetSession() && player->GetSession()->IsBot())
+            CoaBotScheduling::Notify(player->GetGUID(), true);
+    }
+
+    void OnPlayerLevelChanged(Player* player, uint8) override
+    {
+        if (!player || !player->GetSession() || !player->GetSession()->IsBot())
+            return;
+        CoaBotScheduling::Notify(player->GetGUID(), true);
+        if (!sBotMgr->BotsEnabled())
+            return;
+        BotAI::BotRuleset const ruleset = BotAI::GetBotRuleset(player);
+        if (ruleset == BotAI::BotRuleset::Wildcard)
+            BotSpawn::ApplyWildcardBotSetup(player, player->GetLevel());
+        else if (ruleset == BotAI::BotRuleset::Reborn)
+            BotSpawn::ApplyRebornBotSetup(player, player->GetLevel());
+    }
 
     void OnPlayerLogout(Player* player) override
     {
@@ -87,10 +145,10 @@ public:
 
         CreatureTemplate const* cinfo = killer->GetCreatureTemplate();
         Group const* group = killed->GetGroup();
-        LOG_INFO("module.coa-playerbots", "BotDeath: '{}' (class {}, level {}, {} max hp) killed by '{}' (entry {}, level {}, rank {}, {} attackers) on map {} zone {} at ({:.0f} {:.0f} {:.0f}), group of {}, in combat {}.",
+        LOG_INFO("module.coa-playerbots", "BotDeath: '{}' (class {}, level {}, {} max hp) killed by '{}' (entry {}, level {}, rank {}, {} attackers) on map {} zone {} at ({:.0f} {:.0f} {:.0f}), group of {}, in combat {}. Last hits: {}",
             killed->GetName(), uint32(killed->getClass()), uint32(killed->GetLevel()), killed->GetMaxHealth(), killer->GetName(), killer->GetEntry(),
             uint32(killer->GetLevel()), cinfo ? uint32(cinfo->rank) : 0u, killed->getAttackers().size(), killed->GetMapId(), killed->GetZoneId(),
-            killed->GetPositionX(), killed->GetPositionY(), killed->GetPositionZ(), group ? group->GetMembersCount() : 1u, killed->IsInCombat());
+            killed->GetPositionX(), killed->GetPositionY(), killed->GetPositionZ(), group ? group->GetMembersCount() : 1u, killed->IsInCombat(), BotScaling::RecentHits(killed->GetGUID()));
     }
 
     void OnPlayerJustDied(Player* player) override
@@ -110,6 +168,7 @@ public:
         if (!sBotMgr->BotsEnabled() || !player || !rewarder)
             return;
 
+        if (player->GetSession() && player->GetSession()->IsBot()) CoaBotPerf::Increment("bot_kills");
         Unit* victim = rewarder->GetVictim();
         if (!victim)
             return;

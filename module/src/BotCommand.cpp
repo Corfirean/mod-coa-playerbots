@@ -16,10 +16,18 @@
 #include "dialogue/EncounterPresentation.h"
 #include "BotSpawnRandom.h"
 #include "engine/CombatUtility.h"
+#include "dungeon/DungeonEventRegistry.h"
+#include "dungeon/DungeonRoster.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
 #include "BotTalentBuilds.h"
 #include "Chat.h"
+#include "CellImpl.h"
+#include "GridNotifiers.h"
+#include "GridNotifiersImpl.h"
+#include "Creature.h"
+#include "InstanceScript.h"
+#include "Map.h"
 #include "CommandScript.h"
 #include "Creature.h"
 #include "GameTime.h"
@@ -56,6 +64,8 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+using namespace CoaDungeon;  // the scripted dungeon code, kept apart from mod-dungeon-clear
 
 using namespace Acore::ChatCommands;
 
@@ -280,6 +290,7 @@ public:
             { "spawnrandom",  HandleBotSpawnRandomCommand,  rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "spawnleveled", HandleBotSpawnLeveledCommand, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "spawnfleet",   HandleBotSpawnFleetCommand,   rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
+            { "spawncustom",  HandleBotSpawnCustomCommand,  rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "acceptinvite",      HandleBotAcceptInviteCommand,      rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "acceptguildinvite", HandleBotAcceptGuildInviteCommand, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "invite",            HandleBotInviteCommand,            rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
@@ -292,8 +303,10 @@ public:
             { "guildwithdrawgold", HandleBotGuildWithdrawGoldCommand, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "despawn",      HandleBotDespawnCommand,      rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "despawnall",   HandleBotDespawnAllCommand,   rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
+            { "loginall",     HandleBotLoginAllCommand,     rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "spawncancel",  HandleBotSpawnCancelCommand,  rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "purgeall",     HandleBotPurgeAllCommand,     rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
+            { "purgecustomraces", HandleBotPurgeCustomRacesCommand, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "listauras",    HandleBotListAurasCommand,    rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "runchat",      HandleBotRunChatCommand,      rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "hasspells",    HandleBotHasSpellsCommand,    rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
@@ -307,9 +320,11 @@ public:
             { "bgdoors", HandleBotBGDoorsCommand, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "bgpath", HandleBotBGPathCommand, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "profile",      HandleBotProfileCommand,      rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
+            { "abilities",    HandleBotAbilitiesCommand,    rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "resources",    HandleBotResourcesCommand,    rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "strategy",     HandleBotStrategyCommand,     rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "brain",        HandleBotBrainCommand,        rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
+            { "perf", HandleBotPerfCommand, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "worldstats",   HandleBotWorldStatsCommand,   rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "encounter",    HandleBotEncounterCommand,    rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "dialogue",     HandleBotDialogueCommand,     rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
@@ -324,6 +339,7 @@ public:
             { "joinbg",       HandleBotJoinBGCommand,       rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "joinlfg",      HandleBotJoinLfgCommand,      rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "manaspells",   HandleBotManaSpellsCommand,   rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
+            { "roster",       HandleBotRosterCommand,       rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "quickfill",    HandleBotQuickFillCommand,    rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "invitebot",    HandleBotInviteRoleCommand,   rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "botlist",      HandleBotListCommand,         rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
@@ -350,6 +366,17 @@ public:
         };
 
         return commandTable;
+    }
+
+    static bool HandleBotPerfCommand(ChatHandler* handler, Tail args)
+    {
+        std::string action(args);
+        if (action == "reset") CoaBotPerf::Reset();
+        else if (action == "dump")
+            handler->SendSysMessage(CoaBotPerf::RequestDump() ? "CoaBotPerf dump queued" : "CoaBotPerf disabled or dump pending");
+        else if (!action.empty() && action != "status") return false;
+        handler->SendSysMessage(CoaBotPerf::Status());
+        return true;
     }
 
     static bool HandleTrainingCommand(ChatHandler* handler, Tail args)
@@ -422,6 +449,18 @@ public:
         return true;
     }
 
+    static bool HandleBotSpawnCustomCommand(ChatHandler* handler, uint32 count, uint8 level, Optional<uint8> classId, Optional<uint32> specId, Optional<std::string> archetypeId)
+    {
+        if (!sBotMgr->BotsEnabled())
+        {
+            if (handler)
+                handler->SendSysMessage("BotMgr: companions are switched off (CoaBots.Enable = 0).");
+            return true;
+        }
+        BotSpawn::SpawnCustomBots(count, level, classId.value_or(0), specId.value_or(0), archetypeId.value_or(""), handler);
+        return true;
+    }
+
     // Debug/testing entry point: makes an online bot solo-join a real Battleground queue
     // (see BotBattlegroundFill.h) -- there's no other way to exercise that path or the
     // BotBattlegroundFill auto-fill hook it triggers without a real client driving a
@@ -442,6 +481,59 @@ public:
             return true;
         }
         BotBGFill::JoinBotToBattlegroundQueue(bot, bgTypeId, handler);
+        return true;
+    }
+
+    // The dungeon roster the bot's group works through on its map: bosses and objectives in clear order, what is done, the events of the map.
+    static bool HandleBotRosterCommand(ChatHandler* handler, ObjectGuid::LowType charLowGuid)
+    {
+        Player* bot = sBotMgr->FindBotPlayer(charLowGuid);
+        if (!bot || !bot->GetMap())
+        {
+            handler->PSendSysMessage("BotMgr: no online bot with guid {}.", charLowGuid);
+            return true;
+        }
+        Map* map = bot->GetMap();
+        handler->PSendSysMessage("ROSTER map {} difficulty {}: {}", map->GetId(), uint32(map->GetDifficulty()), DungeonRoster::Describe(map, bot));
+        std::string events;
+        for (DungeonEvent const& ev : DungeonEventRegistry::AllEvents())
+            if (ev.mapId == map->GetId())
+                events += Acore::StringFormat("[{} #{} {} steps{}] ", ev.name, ev.id, ev.steps.size(), ev.activation == EventActivation::Conditional ? " cond" : "");
+        handler->PSendSysMessage("EVENTS: {}", events.empty() ? "none" : events);
+        // What the map's script and the surroundings look like right now: the first thing to read when a group stands still.
+        if (InstanceMap* instanceMap = map->ToInstanceMap())
+            if (InstanceScript* inst = instanceMap->GetInstanceScript())
+            {
+                std::string states, data;
+                for (uint32 i = 0; i < 12; ++i)
+                    states += Acore::StringFormat("{}:{} ", i, uint32(inst->GetBossState(i)));
+                for (uint32 i = 0; i < 64; ++i)
+                    if (uint32 v = inst->GetData(i))
+                        data += Acore::StringFormat("{}={} ", i, v);
+                handler->PSendSysMessage("STATE bosses {}| data {}", states, data.empty() ? "none" : data);
+            }
+        std::list<Unit*> units;
+        {
+            Acore::AnyUnitInObjectRangeCheck check(bot, 70.0f);
+            Acore::UnitListSearcher<Acore::AnyUnitInObjectRangeCheck> searcher(bot, units, check);
+            Cell::VisitObjects(bot, searcher, 70.0f);
+        }
+        std::list<Creature*> around;
+        for (Unit* u : units)
+            if (Creature* creature = u->ToCreature())
+                around.push_back(creature);
+        around.sort([&](Creature* a, Creature* b) { return bot->GetExactDist(a) < bot->GetExactDist(b); });
+        std::string census;
+        uint32 shown = 0;
+        for (Creature* c : around)
+        {
+            if (!c || shown >= 22)
+                break;
+            census += Acore::StringFormat("[{} {} {:.0f}yd{}{} f{:x} h{}] ", c->GetEntry(), c->GetName(), bot->GetExactDist(c), c->IsAlive() ? "" : " dead",
+                c->IsInCombat() ? " cmb" : "", c->GetUInt32Value(UNIT_FIELD_FLAGS), c->IsHostileTo(bot) ? 1 : 0);
+            ++shown;
+        }
+        handler->PSendSysMessage("NEAR {}", census.empty() ? "none" : census);
         return true;
     }
 
@@ -759,6 +851,21 @@ public:
         return true;
     }
 
+    // Queues all offline bots to log in gradually (see BotMgr::QueueAllBotsForAutoLogin).
+    static bool HandleBotLoginAllCommand(ChatHandler* handler, Optional<uint32> count)
+    {
+        if (!sBotMgr->BotsEnabled())
+        {
+            if (handler)
+                handler->SendSysMessage("BotMgr: companions are switched off (CoaBots.Enable = 0).");
+            return true;
+        }
+        uint32 queued = sBotMgr->QueueAllBotsForAutoLogin(count.value_or(0));
+        if (handler)
+            handler->PSendSysMessage("BotMgr: queued {} offline bot(s) for login.", queued);
+        return true;
+    }
+
     // Stops queued spawns; bots that already exist are left alone (see BotSpawn::CancelPendingSpawns).
     static bool HandleBotSpawnCancelCommand(ChatHandler* handler)
     {
@@ -780,6 +887,12 @@ public:
     static bool HandleBotPurgeAllCommand(ChatHandler* handler)
     {
         sBotMgr->PurgeAllBots(handler);
+        return true;
+    }
+
+    static bool HandleBotPurgeCustomRacesCommand(ChatHandler* handler)
+    {
+        sBotMgr->PurgeCustomRaceBots(handler);
         return true;
     }
 
@@ -1102,6 +1215,20 @@ public:
             return true;
         }
         BotAI::ReportProfile(bot, handler);
+        return true;
+    }
+
+    // Why a bot may not use its abilities: ruleset, profile, per-ability resolution, form gating, real spellbook.
+    static bool HandleBotAbilitiesCommand(ChatHandler* handler, ObjectGuid::LowType charLowGuid)
+    {
+        Player* bot = sBotMgr->FindBotPlayer(charLowGuid);
+        if (!bot)
+        {
+            if (handler)
+                handler->PSendSysMessage("BotMgr: no online bot with guid {}.", charLowGuid);
+            return true;
+        }
+        BotAI::ReportAbilities(bot, handler);
         return true;
     }
 
