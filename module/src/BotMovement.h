@@ -43,13 +43,19 @@ namespace BotMovement
     LocomotionToken MoveTo(Player* bot, MoveOwner owner, float x, float y, float z, bool forceDestination = false);
 
     // Internal execution variant with explicit MoveMode (Point vs Navigate) and optional dispatch guard
-    LocomotionToken MoveToInternal(Player* bot, MoveOwner owner, float x, float y, float z, bool forceDestination, MoveMode executionMode, std::optional<MovementDispatchGuard> guard = std::nullopt);
+    LocomotionToken MoveToInternal(Player* bot, MoveOwner owner, float x, float y, float z, bool forceDestination,
+        MoveMode executionMode, std::optional<MovementDispatchGuard> guard = std::nullopt,
+        std::optional<G3D::Vector3>* stagedVia = nullptr);
 
     // Goal-directed multi-leg travel with progress tracking, navmesh-aware detour, and backtrack recovery.
-    NavStatus Navigate(Player* bot, MoveOwner owner, uint64 goalId, float x, float y, float z, float acceptRadius, LocomotionToken* outToken = nullptr, bool allowMount = true);
+    NavStatus Navigate(Player* bot, MoveOwner owner, uint64 goalId, float x, float y, float z, float acceptRadius,
+        LocomotionToken* outToken = nullptr, bool allowMount = true, bool preserveGoalHeight = false);
+
+    Movement::PlayerNavigation::Status GetFollowRecovery(Player const* bot, MoveOwner owner, ObjectGuid target);
 
     // Arbitrated following: idempotent with deadzone hysteresis to eliminate generator ping-pong.
-    LocomotionToken Follow(Player* bot, MoveOwner owner, Unit* target, float dist = 2.0f, float angle = 0.0f);
+    LocomotionToken Follow(Player* bot, MoveOwner owner, Unit* target, float dist = 2.0f, float angle = 0.0f,
+        std::optional<float> formationColumnRange = std::nullopt);
 
     // Arbitrated combat chasing: idempotent range banding without spline jitter.
     LocomotionToken Chase(Player* bot, MoveOwner owner, Unit* target, float minRange = 0.0f, float maxRange = 0.0f, float angle = 0.0f);
@@ -141,6 +147,7 @@ namespace BotMovement
 
     // Returns a safe value-copy snapshot of aggregated telemetry counters.
     MovementStats Stats();
+    std::size_t CachedPathFailures();
 
     // Diagnostics and command inspection
     std::string Describe(Player* bot);

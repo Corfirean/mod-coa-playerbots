@@ -1,4 +1,5 @@
 #include "BotMovement.h"
+#include "AreaDefines.h"
 #include "Timer.h"
 #include "AscensionCollectibleSpellData.h"
 #include "Optional.h"
@@ -10,20 +11,26 @@
 #include "Map.h"
 #include "MapCollisionData.h"
 #include "MotionMaster.h"
+#include "MoveSpline.h"
 #include "ObjectAccessor.h"
 #include "PathGenerator.h"
 #include "Player.h"
+#include "PlayerTraversal.h"
 #include "SpellMgr.h"
 #include "SpellInfo.h"
 #include "StringFormat.h"
 #include "UnitDefines.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -69,9 +76,9 @@ namespace
     constexpr float SAME_POINT_YARDS = 1.0f;
     constexpr float LEG_YARDS = 120.0f;
     constexpr float GOAL_MOVED_YARDS = 4.0f;
-    constexpr uint32 NOPATH_RECHECK_COOLDOWN_MS = 4000;
     constexpr uint32 MOUNT_FAIL_BACKOFF_MS = 1500;
     NavProgressRules const PROGRESS_RULES;
+    namespace Navigation = Movement::PlayerNavigation;
 
     uint32 NowMs()
     {
@@ -83,14 +90,64 @@ namespace
         return std::hypot(ax - bx, ay - by);
     }
 
+    MovementMapContext MapContext(Player const& bot)
+    {
+        return {bot.GetMapId(), bot.GetInstanceId(), bot.GetPhaseMask()};
+    }
+
     float ResolveGroundZ(Player* bot, float x, float y, float z)
     {
         float groundZ = z;
-        if (!bot->CanFly())
+        if (!bot->IsFlying())
             bot->UpdateAllowedPositionZ(x, y, groundZ);
         if (groundZ <= INVALID_HEIGHT)
             groundZ = z;
         return groundZ;
+    }
+
+    bool IsStartHeightRefusal(PlayerPathResult const& result)
+    {
+        return result.rejection == PlayerPathRejection::InvalidHeight && std::string_view(result.detail) == "start endpoint height";
+    }
+
+    bool IsStartTerrainRefusal(PlayerPathResult const& result)
+    {
+        return result.rejection == PlayerPathRejection::InvalidHeight && result.segment == 0 &&
+            result.obstruction.kind == PlayerPathObstacle::Terrain;
+    }
+
+    bool FinishLandedFall(Player* bot)
+    {
+        if (!bot->IsFalling() || !bot->movespline->Finalized() || bot->HasUnitState(UNIT_STATE_JUMPING)
+            || bot->CanFly() || bot->IsFlying() || bot->IsHovering() || bot->IsInFlight()
+            || bot->IsInWater() || bot->GetVehicle())
+            return false;
+        float const groundZ = bot->GetMapHeight(bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(),
+            true, MAX_FALL_DISTANCE);
+        float const clearance = bot->GetPositionZ() - groundZ;
+        if (!(groundZ > INVALID_HEIGHT && clearance < 0.1f))
+            return false;
+        if (clearance < -PlayerTraversal::FallSurfaceTolerance)
+        {
+            // A stopped spline can leave the foot sample slightly inside a sloped support surface.
+            G3D::Vector3 const feet{bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ()};
+            G3D::Vector3 const support{feet.x, feet.y, groundZ};
+            if (bot->GetTransport() || bot->IsBeingTeleported() || BotMovement::IsExternallyControlled(bot) ||
+                !PathGenerator::IsWalkableClimb(feet.x, feet.y, feet.z, support.x, support.y, support.z,
+                    bot->GetCollisionHeight()) ||
+                !PlayerTraversal::CheckFallSegment(*bot, feet, support, true))
+                return false;
+        }
+        MovementInfo landed = bot->m_movementInfo;
+        landed.pos.Relocate(bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(), bot->GetOrientation());
+        landed.RemoveMovementFlag(MOVEMENTFLAG_FALLING | MOVEMENTFLAG_FALLING_FAR);
+        bot->HandleFall(landed);
+        bot->RemoveUnitMovementFlag(MOVEMENTFLAG_FALLING | MOVEMENTFLAG_FALLING_FAR);
+        bot->m_movementInfo.SetFallTime(0);
+        bot->SetFallInformation(0, bot->GetPositionZ());
+        bot->RemoveAurasWithInterruptFlags(AURA_INTERRUPT_FLAG_LANDING);
+        bot->SendMovementFlagUpdate();
+        return true;
     }
 
     void RecordTransitionLocked(LocomotionShard& shard, ObjectGuid botGuid, LocomotionState oldState, LocomotionState newState,
@@ -135,6 +192,9 @@ namespace
         {
             std::lock_guard<std::mutex> lock(shard.mutex);
             LocomotionStateStore::AdvanceIntentEpochLocked(shard, bot->GetGUID(), owner);
+            auto const cached = shard.nopathCache.find(bot->GetGUID());
+            if (cached != shard.nopathCache.end() && (owner == MoveOwner::None || cached->second.owner == owner))
+                shard.nopathCache.erase(cached);
             auto itr = shard.locomotion.find(bot->GetGUID());
             if (itr != shard.locomotion.end() && (itr->second.owner == owner || owner == MoveOwner::None))
             {
@@ -171,6 +231,7 @@ namespace
                 itr->second.mode = MoveMode::Idle;
                 itr->second.state = LocomotionState::Idle;
                 shard.requests.erase(bot->GetGUID());
+                shard.nopathCache.erase(bot->GetGUID());
                 matched = true;
             }
         }
@@ -241,7 +302,52 @@ namespace
     // dungeon with stacked levels (a corridor at -37 became -52 below it) and the point would be off the mesh.
     thread_local bool g_trustGivenZ = false;
 
-    bool RouteWaypoint(Player* bot, float gx, float gy, float gz, float& ox, float& oy, float& oz,
+    std::optional<G3D::Vector3> RouteSurfacePoint(Player const& bot, dtNavMeshQuery const& query,
+        dtPolyRef const* first, dtPolyRef const* last, std::array<float, 3> const& sample)
+    {
+        std::optional<G3D::Vector3> candidate;
+        float closestHeight = std::numeric_limits<float>::infinity();
+        for (dtPolyRef const* ref = first; ref <= last; ++ref)
+        {
+            dtMeshTile const* tile = nullptr;
+            dtPoly const* poly = nullptr;
+            float meshZ;
+            if (dtStatusFailed(query.getAttachedNavMesh()->getTileAndPolyByRef(*ref, &tile, &poly)) ||
+                poly->getType() != DT_POLYTYPE_GROUND)
+                continue;
+
+            std::array<float, 3> point = sample;
+            if (dtStatusFailed(query.getPolyHeight(*ref, sample.data(), &meshZ)))
+            {
+                // Arathi's funnel can run along a polygon edge without a successful height lookup.
+                if (bot.GetMapId() != MAP_ARATHI_BASIN ||
+                    dtStatusFailed(query.closestPointOnPoly(*ref, sample.data(), point.data(), nullptr)) ||
+                    std::nextafter(sample[0], point[0]) != point[0] ||
+                    std::nextafter(sample[2], point[2]) != point[2])
+                    continue;
+
+                meshZ = point[1];
+            }
+
+            float const offset = std::abs(meshZ - sample[1]);
+            if (!(offset < closestHeight))
+                continue;
+            closestHeight = offset;
+            candidate = G3D::Vector3(point[2], point[0], sample[1]);
+            if (poly->flags & NAV_GROUND)
+            {
+                float const surface = bot.GetMap()->GetHeight(bot.GetPhaseMask(), point[2], point[0],
+                    meshZ + 1.0f, true, 2.0f);
+                if (std::abs(surface - meshZ) >= SAME_POINT_YARDS || !Acore::IsValidMapCoord(point[2], point[0], surface))
+                    candidate.reset();
+                else
+                    candidate->z = surface;
+            }
+        }
+        return candidate;
+    }
+
+    bool RouteWaypoints(Player* bot, float gx, float gy, float gz, Movement::PointsArray* waypoints,
         float* routeDistance = nullptr)
     {
         Map* map = bot->GetMap();
@@ -251,9 +357,13 @@ namespace
         if (!query)
             return false;
 
+        bool const battleground = map->GetId() == MAP_WARSONG_GULCH || map->GetId() == MAP_ARATHI_BASIN;
+        bool const ground = battleground && !bot->HasUnitMovementFlag(MOVEMENTFLAG_SWIMMING) &&
+            !PlayerTraversal::IsDeepWater(*bot, map->GetLiquidData(bot->GetPhaseMask(), gx, gy, gz,
+                bot->GetCollisionHeight(), {}));
         dtQueryFilter filter;
-        filter.setIncludeFlags(NAV_GROUND | NAV_WATER);
-        filter.setExcludeFlags(0);
+        filter.setIncludeFlags(ground ? NAV_GROUND : NAV_GROUND | NAV_WATER);
+        filter.setExcludeFlags(ground ? NAV_GROUND_STEEP | NAV_WATER | NAV_MAGMA | NAV_SLIME : 0);
 
         // Detour works in (y, z, x) of the world coordinates.
         float const start[3] = { bot->GetPositionY(), bot->GetPositionZ(), bot->GetPositionX() };
@@ -270,7 +380,19 @@ namespace
         constexpr int MAX_POINTS = 512;
         dtPolyRef polys[MAX_POLYS];
         int polyCount = 0;
-        if (dtStatusFailed(query->findPath(startRef, endRef, startPt, endPt, &filter, polys, &polyCount, MAX_POLYS)) || polyCount <= 0)
+        dtStatus corridor = query->findPath(startRef, endRef, startPt, endPt, &filter, polys, &polyCount, MAX_POLYS);
+        dtNavMeshQuery expandedQuery;
+        if (dtStatusDetail(corridor, DT_OUT_OF_NODES))
+        {
+            // Retry only the exhausted search. A distance estimate and its subsequent leg use the same bound.
+            int const retryNodeLimit = battleground ? 4096 : 2048;
+            if (dtStatusFailed(expandedQuery.init(query->getAttachedNavMesh(), retryNodeLimit)))
+                return false;
+            query = &expandedQuery;
+            corridor = query->findPath(startRef, endRef, startPt, endPt, &filter, polys, &polyCount, MAX_POLYS);
+        }
+        if (dtStatusFailed(corridor) || dtStatusDetail(corridor, DT_PARTIAL_RESULT | DT_BUFFER_TOO_SMALL | DT_OUT_OF_NODES) ||
+            polyCount <= 0 || polys[polyCount - 1] != endRef)
             return false;
 
         float closestEnd[3];
@@ -279,8 +401,11 @@ namespace
             return false;
 
         float points[MAX_POINTS * 3];
+        dtPolyRef pointRefs[MAX_POINTS];
         int pointCount = 0;
-        if (dtStatusFailed(query->findStraightPath(startPt, closestEnd, polys, polyCount, points, nullptr, nullptr, &pointCount, MAX_POINTS)) || pointCount < 2)
+        dtStatus const straight = query->findStraightPath(startPt, closestEnd, polys, polyCount,
+            points, nullptr, waypoints ? pointRefs : nullptr, &pointCount, MAX_POINTS);
+        if (dtStatusFailed(straight) || dtStatusDetail(straight, DT_PARTIAL_RESULT | DT_BUFFER_TOO_SMALL) || pointCount < 2)
             return false;
 
         if (routeDistance)
@@ -295,34 +420,54 @@ namespace
             }
         }
 
-        float walked = 0.0f;
-        float lastX = points[0], lastY = points[1], lastZ = points[2];
-        for (int i = 1; i < pointCount; ++i)
+        if (!waypoints)
+            return true;
+
+        dtPolyRef const* const corridorBegin = polys;
+        dtPolyRef const* const corridorEnd = polys + polyCount;
+        constexpr float steps[] = { ROUTE_STEP_YARDS, ROUTE_STEP_YARDS / 2, ROUTE_STEP_YARDS / 4,
+            ROUTE_STEP_YARDS / 8, ROUTE_STEP_YARDS / 16, ROUTE_STEP_YARDS / 32, ROUTE_STEP_YARDS / 64 };
+        std::size_t const stepCount = map->GetId() == MAP_ARATHI_BASIN ? std::size(steps) : (battleground ? 5 : 3);
+        for (float remaining : std::span(steps).first(stepCount))
         {
-            float const dx = points[i * 3] - lastX, dy = points[i * 3 + 1] - lastY, dz = points[i * 3 + 2] - lastZ;
-            float const seg = std::sqrt(dx * dx + dy * dy + dz * dz);
-            if (walked + seg >= ROUTE_STEP_YARDS)
+            for (int i = 1; i < pointCount; ++i)
             {
-                float const t = seg > 0.0f ? (ROUTE_STEP_YARDS - walked) / seg : 0.0f;
-                // back to world coordinates: x = detour z, y = detour x, z = detour y
-                ox = lastZ + dz * t;
-                oy = lastX + dx * t;
-                oz = lastY + dy * t;
-                return true;
+                float const* next = &points[3 * i];
+                float const* prior = next - 3;
+                float const length = std::hypot(next[0] - prior[0], next[1] - prior[1], next[2] - prior[2]);
+                if (length < remaining && i + 1 < pointCount)
+                {
+                    remaining -= length;
+                    continue;
+                }
+
+                float const t = length > 0.0f ? std::min(1.0f, remaining / length) : 0.0f;
+                std::array<float, 3> const sample{ std::lerp(prior[0], next[0], t),
+                    std::lerp(prior[1], next[1], t), std::lerp(prior[2], next[2], t) };
+                // Funnel heights between corners can lie above or below the actual corridor surface.
+                auto const* first = std::find(corridorBegin, corridorEnd, pointRefs[i - 1]);
+                auto const* last = std::find(first, corridorEnd, pointRefs[i] ? pointRefs[i] : polys[polyCount - 1]);
+                if (last != corridorEnd)
+                    if (auto const point = RouteSurfacePoint(*bot, *query, first, last, sample);
+                        point && (waypoints->empty() || waypoints->back() != *point))
+                        waypoints->push_back(*point);
+                break;
             }
-            walked += seg;
-            lastX = points[i * 3];
-            lastY = points[i * 3 + 1];
-            lastZ = points[i * 3 + 2];
         }
-        // the whole corridor is short enough: go to its end
-        ox = lastZ;
-        oy = lastX;
-        oz = lastY;
         return true;
     }
 
-    LocomotionToken IssueLeg(Player* bot, MovementRequest& req)
+    NavSplineWindow CurrentSplineWindow(Player const& bot)
+    {
+        if (!bot.GetMotionMaster()->HasLaunchedPlayerPath())
+            return {};
+
+        auto const& spline = *bot.movespline;
+        return NavSplineWindow::FromIndices(spline._currentSplineIdx(), spline._Spline().first(),
+            spline._Spline().last());
+    }
+
+    LocomotionToken IssueLeg(Player* bot, MovementRequest& req, bool resumeStagedDetour)
     {
         float bx = bot->GetPositionX();
         float by = bot->GetPositionY();
@@ -331,7 +476,7 @@ namespace
         float ty = req.y;
         float tz = req.z;
 
-        if (req.recoveryMode == RecoveryMode::DetourLeft || req.recoveryMode == RecoveryMode::DetourRight)
+        if (resumeStagedDetour || req.recoveryMode == RecoveryMode::DetourLeft || req.recoveryMode == RecoveryMode::DetourRight)
         {
             tx = req.detourX;
             ty = req.detourY;
@@ -358,19 +503,22 @@ namespace
         // Token-safe: Issue leg under explicit Navigate MoveMode and carry request generation guard.
         MovementDispatchGuard guard{req.requestGeneration, req.goalId};
         Map* map = bot->FindMap();
-        bool const preserveGoalHeight = map && map->IsDungeon();
-        auto issuePoint = [&](float px, float py, float pz, bool preserveHeight)
+        bool const preserveGoalHeight = req.preserveGoalHeight || (map && map->IsDungeon());
+        std::optional<G3D::Vector3> stagedVia;
+        auto issuePoint = [&](float px, float py, float pz, bool preserveHeight, bool allowStagedDetour)
         {
             bool const previousTrust = g_trustGivenZ;
             g_trustGivenZ = previousTrust || preserveHeight;
             LocomotionToken issued = BotMovement::MoveToInternal(bot, req.owner, px, py, pz, false,
-                MoveMode::Navigate, guard);
+                MoveMode::Navigate, guard, allowStagedDetour ? &stagedVia : nullptr);
             g_trustGivenZ = previousTrust;
             return issued;
         };
-        LocomotionToken token = issuePoint(tx, ty, tz,
-            preserveGoalHeight && tx == req.x && ty == req.y && tz == req.z);
-        if (!token.IsValid() && req.recoveryMode == RecoveryMode::None && (tx != req.x || ty != req.y))
+        bool const isGoal = tx == req.x && ty == req.y && tz == req.z;
+        bool const preserveHeight = isGoal ? preserveGoalHeight : resumeStagedDetour;
+        LocomotionToken token = issuePoint(tx, ty, tz, preserveHeight,
+            isGoal && !resumeStagedDetour && req.recoveryMode == RecoveryMode::None);
+        if (!token.IsValid() && !resumeStagedDetour && req.recoveryMode == RecoveryMode::None && !isGoal)
         {
             // The leg point is a straight-line guess towards the goal. In a cave or a corridor it lies inside rock, has no path, and the first leg
             // used to fail for good (an auto-dungeon tank stood at the entrance because of it). Ask for the path to the goal itself instead: the
@@ -378,25 +526,41 @@ namespace
             tx = req.x;
             ty = req.y;
             tz = req.z;
-            token = issuePoint(tx, ty, tz, preserveGoalHeight);
+            token = issuePoint(tx, ty, tz, preserveGoalHeight, true);
         }
-        if (!token.IsValid() && req.recoveryMode == RecoveryMode::None)
+        if (!token.IsValid() && !resumeStagedDetour && req.recoveryMode == RecoveryMode::None)
         {
-            float wx = 0.0f, wy = 0.0f, wz = 0.0f;
-            if (RouteWaypoint(bot, req.x, req.y, req.z, wx, wy, wz) && Dist2d(bx, by, wx, wy) > SAME_POINT_YARDS)
+            Movement::PointsArray waypoints;
+            RouteWaypoints(bot, req.x, req.y, req.z, &waypoints);
+            for (auto const& point : waypoints)
             {
-                tx = wx;
-                ty = wy;
-                tz = wz;
-                g_trustGivenZ = true;
-                token = BotMovement::MoveToInternal(bot, req.owner, tx, ty, tz, /*forceDestination=*/false, MoveMode::Navigate, guard);
-                g_trustGivenZ = false;
+                if (Dist2d(bx, by, point.x, point.y) <= SAME_POINT_YARDS)
+                    continue;
+                tx = point.x;
+                ty = point.y;
+                tz = point.z;
+                token = issuePoint(tx, ty, tz, true, true);
+                if (token.IsValid())
+                    break;
             }
         }
         if (!token.IsValid())
             return {};
 
+        if (stagedVia)
+        {
+            req.detourX = tx;
+            req.detourY = ty;
+            req.detourZ = tz;
+            tx = stagedVia->x;
+            ty = stagedVia->y;
+            req.recoveryMode = RecoveryMode::StagedDetour;
+            _stats.detours.fetch_add(1, std::memory_order_relaxed);
+        }
         NavigateTransaction::CommitLeg(req, token, tx, ty, NowMs());
+        req.legProgress = {};
+        NavSplineWindow const window = CurrentSplineWindow(*bot);
+        req.legProgress.Observe(bot->movespline->GetId(), window.segment, bot->movespline->timePassed());
         if (req.recoveryMode == RecoveryMode::Backtrack)
             req.backtrackCommandId = token.commandId;
 
@@ -492,6 +656,17 @@ namespace BotMovement
         return _stats.Snapshot();
     }
 
+    std::size_t CachedPathFailures()
+    {
+        std::size_t count = 0;
+        for (LocomotionShard& shard : LocomotionStateStore::GetAllShards())
+        {
+            std::lock_guard<std::mutex> lock(shard.mutex);
+            count += shard.nopathCache.size();
+        }
+        return count;
+    }
+
     // =========================================================================
     // Arbitrated Locomotion Primitives (Linearized Physical Dispatch & Token-Safe)
     // =========================================================================
@@ -515,10 +690,27 @@ namespace BotMovement
             owner == MoveOwner::Corpse ? "CorpseRun" : "AutoDungeon", bot->GetName(), reason, x, y, bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ());
     }
 
-    LocomotionToken MoveToInternal(Player* bot, MoveOwner owner, float x, float y, float z, bool forceDestination, MoveMode executionMode, std::optional<MovementDispatchGuard> guard)
+    LocomotionToken MoveToInternal(Player* bot, MoveOwner owner, float x, float y, float z, bool forceDestination,
+        MoveMode executionMode, std::optional<MovementDispatchGuard> guard, std::optional<G3D::Vector3>* stagedVia)
     {
-        if (!bot || !bot->IsInWorld())
+        if (!bot)
             return {};
+        if (!bot->IsInWorld() || !bot->FindMap() || bot->IsBeingTeleported())
+        {
+            bot->GetMotionMaster()->SetPlayerPathResult({PlayerPathRejection::InvalidMap});
+            return {};
+        }
+        if (!Acore::IsValidMapCoord(x, y, z))
+        {
+            bot->GetMotionMaster()->SetPlayerPathResult({PlayerPathRejection::InvalidCoordinates});
+            return {};
+        }
+        if (forceDestination)
+        {
+            bot->GetMotionMaster()->SetPlayerPathResult({PlayerPathRejection::InvalidMovementMode,
+                PATHFIND_BLANK, -1, "forced destination"});
+            return {};
+        }
 
         // A released ghost is not alive, but walking back to its corpse is exactly what it has to do: refusing
         // every move of a dead bot meant no ghost ever reached its body and each came back only on the failsafe.
@@ -529,23 +721,39 @@ namespace BotMovement
         // ranged bot from walking anywhere (retreating from a target in its dead zone, following, auto-dungeon legs) while it was on.
         if (bot->IsNonMeleeSpellCast(false, false, /*skipAutorepeat=*/true))
         {
+            bot->GetMotionMaster()->SetPlayerPathResult({PlayerPathRejection::InvalidMovementMode,
+                PATHFIND_BLANK, -1, "casting"});
             NoteMoveRefusal(bot, owner, "the bot is casting a spell", x, y);
             return {};
         }
 
         if (IsExternallyControlled(bot))
         {
+            bot->GetMotionMaster()->SetPlayerPathResult({PlayerPathRejection::InvalidMovementMode,
+                PATHFIND_BLANK, -1, "external movement"});
             NoteMoveRefusal(bot, owner, "the bot is externally controlled (flight, stun, charge, ...)", x, y);
             return {};
         }
 
         uint32 now = NowMs();
+        float startX, startY, startZ;
+        bot->GetPosition(startX, startY, startZ);
+        bool const swimming = bot->HasUnitMovementFlag(MOVEMENTFLAG_SWIMMING);
         float groundZ = g_trustGivenZ ? z : ResolveGroundZ(bot, x, y, z);
+        if (!Acore::IsValidMapCoord(x, y, groundZ) || std::fabs(groundZ - z) >= SAME_POINT_YARDS)
+        {
+            bot->GetMotionMaster()->SetPlayerPathResult({PlayerPathRejection::InvalidHeight,
+                PATHFIND_BLANK, -1, "goal projection changed floor"});
+            return {};
+        }
+        MovementMapContext const map = MapContext(*bot);
+        ObjectGuid const groupGuid = bot->GetGroup() ? bot->GetGroup()->GetGUID() : ObjectGuid::Empty;
         LocomotionShard& shard = LocomotionStateStore::GetShard(bot->GetGUID());
 
         // Step 1: Pre-validation and plan ticket allocation under shard state lock.
         // TRANSACTIONAL: Do NOT commit owner or increment commandId before PathGenerator succeeds!
         uint64 myPlanTicket = 0;
+        std::optional<NopathCacheEntry> cachedPoint;
         {
             std::lock_guard<std::mutex> lock(shard.mutex);
 
@@ -564,54 +772,76 @@ namespace BotMovement
                 // Redundancy check: if already walking to essentially the same point
                 if (rec.owner == owner && (rec.mode == executionMode || (rec.mode == MoveMode::Point && executionMode == MoveMode::Navigate)) &&
                     bot->GetMotionMaster()->GetCurrentMovementGeneratorType() == POINT_MOTION_TYPE &&
+                    bot->movespline->IsValidatedPlayerPath() && !bot->movespline->Finalized() &&
                     std::fabs(rec.destX - x) <= SAME_POINT_YARDS &&
                     std::fabs(rec.destY - y) <= SAME_POINT_YARDS &&
-                    std::fabs(rec.destZ - groundZ) <= SAME_POINT_YARDS * 3.0f)
+                    std::fabs(rec.destZ - groundZ) <= SAME_POINT_YARDS)
                 {
                     _stats.redundantSkipped.fetch_add(1, std::memory_order_relaxed);
                     return LocomotionToken{bot->GetGUID(), owner, rec.commandId};
                 }
             }
 
-            // No-path cache check: avoid flooding navmesh queries for known unreachable points
             auto cached = shard.nopathCache.find(bot->GetGUID());
-            if (cached != shard.nopathCache.end() && cached->second.owner == owner && now < cached->second.expiresAtMs &&
+            if (executionMode == MoveMode::Point && cached != shard.nopathCache.end() &&
+                cached->second.owner == owner && cached->second.map == map && cached->second.groupGuid == groupGuid &&
+                cached->second.swimming == swimming &&
+                std::fabs(cached->second.startX - startX) <= SAME_POINT_YARDS &&
+                std::fabs(cached->second.startY - startY) <= SAME_POINT_YARDS &&
+                std::fabs(cached->second.startZ - startZ) <= SAME_POINT_YARDS &&
                 std::fabs(cached->second.x - x) <= SAME_POINT_YARDS &&
                 std::fabs(cached->second.y - y) <= SAME_POINT_YARDS &&
-                std::fabs(cached->second.z - groundZ) <= SAME_POINT_YARDS * 3.0f)
+                std::fabs(cached->second.z - groundZ) <= SAME_POINT_YARDS)
+                cachedPoint = cached->second;
+        }
+
+        Navigation::Recovery pointRecovery;
+        if (cachedPoint)
+        {
+            pointRecovery = cachedPoint->recovery;
+            auto before = pointRecovery.GetStatus();
+            if (Navigation::RecheckDynamicObstacle(*bot, pointRecovery, now))
+                Navigation::Trace(*bot, before, pointRecovery.GetStatus(), "recorded dynamic obstruction cleared");
+            before = pointRecovery.GetStatus();
+            bool const ready = pointRecovery.StartRetry(now);
+            Navigation::Trace(*bot, before, pointRecovery.GetStatus(),
+                ready ? "point request needs fresh validation" : "point request is deferred");
+            std::lock_guard<std::mutex> lock(shard.mutex);
+            if (!LocomotionStateStore::IsPlanCurrentLocked(shard, bot->GetGUID(), owner, myPlanTicket))
+                return {};
+            shard.nopathCache[bot->GetGUID()].recovery = pointRecovery;
+            if (!ready)
             {
-                NoteMoveRefusal(bot, owner, "no path to this point (cached)", x, y);
+                bot->GetMotionMaster()->SetPlayerPathResult(cachedPoint->refusal);
                 return {};
             }
+            before = pointRecovery.GetStatus();
+            pointRecovery.Planning(false);
+            Navigation::Trace(*bot, before, pointRecovery.GetStatus(), "request checked point route");
         }
 
         // Step 2: Outside shard state lock AND outside dispatch gate: compute PathGenerator!
         // This ensures unrelated bots sharing the striped dispatch gate are not blocked during pathfinding.
-        bool pathValid = true;
-        uint32 failedPathType = 0;
-        if (!bot->CanFly())
-        {
-            PathGenerator path(bot);
-            path.CalculatePath(x, y, groundZ, forceDestination);
-            if (path.GetPathType() & (PATHFIND_NOPATH | PATHFIND_NOT_USING_PATH))
-            {
-                pathValid = false;
-                failedPathType = uint32(path.GetPathType());
-            }
-        }
+        PathGenerator path(bot);
+        std::optional<G3D::Vector3> via;
+        PlayerPathResult const pathResult = path.CalculatePlayerPath(x, y, groundZ, stagedVia ? &via : nullptr);
 
         // Step 3: Handle path result under shard state lock
-        if (!pathValid)
+        if (!pathResult)
         {
             std::lock_guard<std::mutex> lock(shard.mutex);
-            // Record failure in nopath cache WITHOUT touching rec.owner or rec.commandId!
-            NopathCacheEntry& entry = shard.nopathCache[bot->GetGUID()];
-            entry.owner = owner;
-            entry.x = x;
-            entry.y = y;
-            entry.z = groundZ;
-            entry.expiresAtMs = now + NOPATH_RECHECK_COOLDOWN_MS;
-            NoteMoveRefusal(bot, owner, Acore::StringFormat("the navigation mesh has no path to this point (path type {}, z {:.1f})", failedPathType, groundZ).c_str(), x, y);
+            if (!LocomotionStateStore::IsPlanCurrentLocked(shard, bot->GetGUID(), owner, myPlanTicket))
+                return {};
+            if (executionMode == MoveMode::Point && Navigation::Classify(pathResult) != Navigation::Cause::MovementRestricted)
+            {
+                auto const before = pointRecovery.GetStatus();
+                pointRecovery.Failure(now, pathResult);
+                Navigation::Trace(*bot, before, pointRecovery.GetStatus(), pathResult.detail);
+                shard.nopathCache[bot->GetGUID()] = {owner, map, x, y, groundZ, startX, startY, startZ, swimming,
+                    groupGuid, pathResult, pointRecovery};
+            }
+            bot->GetMotionMaster()->SetPlayerPathResult(pathResult);
+            NoteMoveRefusal(bot, owner, PlayerPathRejectionName(pathResult.rejection), x, y);
             return {};
         }
 
@@ -625,6 +855,13 @@ namespace BotMovement
             // Revalidate CanClaim in case state changed during PathGenerator calculation
             if (!LocomotionStateStore::CanClaimLocked(shard, bot->GetGUID(), owner, false))
                 return {};
+
+            if (!(MapContext(*bot) == map) || bot->IsBeingTeleported())
+            {
+                bot->GetMotionMaster()->SetPlayerPathResult({bot->GetInstanceId() != map.instanceId ?
+                    PlayerPathRejection::InvalidInstance : PlayerPathRejection::InvalidMap});
+                return {};
+            }
 
             // Planning ticket epoch check: older plan cannot overwrite newer intent
             if (!LocomotionStateStore::IsPlanCurrentLocked(shard, bot->GetGUID(), owner, myPlanTicket))
@@ -644,6 +881,25 @@ namespace BotMovement
                 }
             }
 
+        }
+
+        if (!bot->GetMotionMaster()->MovePointAlongPath(uint32(owner), path.TakePath(), pathResult))
+        {
+            NoteMoveRefusal(bot, owner, "MotionMaster could not launch the checked route", x, y);
+            return {};
+        }
+
+        if (via)
+        {
+            x = via->x;
+            y = via->y;
+            groundZ = via->z;
+        }
+        if (stagedVia)
+            *stagedVia = via;
+
+        {
+            std::lock_guard<std::mutex> lock(shard.mutex);
             BotLocomotionRecord& rec = shard.locomotion[bot->GetGUID()];
             rec.commandId++;
             rec.owner = owner;
@@ -659,17 +915,20 @@ namespace BotMovement
             if (executionMode != MoveMode::Navigate)
             {
                 shard.requests.erase(bot->GetGUID());
+                rec.pointMap = map;
+                rec.pointGroup = groupGuid;
+                auto const before = pointRecovery.GetStatus();
+                pointRecovery.Launch(now, false);
+                Navigation::Trace(*bot, before, pointRecovery.GetStatus(), "approved point spline launched");
+                rec.pointNavigation = pointRecovery;
             }
+            shard.nopathCache.erase(bot->GetGUID());
 
             RecordTransitionLocked(shard, bot->GetGUID(), LocomotionState::Planning, LocomotionState::Moving,
                 owner, executionMode, (executionMode == MoveMode::Navigate ? "NavigateLegIssued" : "MovePointIssued"),
                 x, y, groundZ, now);
         }
 
-        // Step 5: Dispatch MotionMaster MovePoint outside shard state lock (under dispatch gate)
-        ClearAuthorizedMovement(bot);
-        bot->GetMotionMaster()->MovePoint(uint32(owner), x, y, groundZ, FORCED_MOVEMENT_NONE, 0.0f, 0.0f,
-            /*generatePath=*/true, forceDestination);
         _stats.issued.fetch_add(1, std::memory_order_relaxed);
 
         return token;
@@ -680,16 +939,19 @@ namespace BotMovement
         return MoveToInternal(bot, owner, x, y, z, forceDestination, MoveMode::Point);
     }
 
-    NavStatus Navigate(Player* bot, MoveOwner owner, uint64 goalId, float x, float y, float z, float acceptRadius, LocomotionToken* outToken, bool allowMount)
+    NavStatus Navigate(Player* bot, MoveOwner owner, uint64 goalId, float x, float y, float z, float acceptRadius,
+        LocomotionToken* outToken, bool allowMount, bool preserveGoalHeight)
     {
-        if (!bot || !bot->IsInWorld())
+        if (!bot || !bot->IsInWorld() || bot->IsBeingTeleported())
             return NavStatus::Blocked;
+        if (!Acore::IsValidMapCoord(x, y, z))
+        {
+            bot->GetMotionMaster()->SetPlayerPathResult({PlayerPathRejection::InvalidCoordinates});
+            return NavStatus::Blocked;
+        }
 
         // A released ghost walking back to its corpse (see MoveToInternal).
         if (!bot->IsAlive() && !(owner == MoveOwner::Corpse && bot->HasPlayerFlag(PLAYER_FLAGS_GHOST)))
-            return NavStatus::Blocked;
-
-        if (IsExternallyControlled(bot))
             return NavStatus::Blocked;
 
         uint32 now = NowMs();
@@ -697,17 +959,20 @@ namespace BotMovement
         float by = bot->GetPositionY();
         float bz = bot->GetPositionZ();
         float distToGoal = std::hypot(Dist2d(bx, by, x, y), bz - z);
+        bool const atGoal = distToGoal <= acceptRadius && std::abs(bz - z) <= SAME_POINT_YARDS;
+        MovementMapContext const map = MapContext(*bot);
+        ObjectGuid const groupGuid = bot->GetGroup() ? bot->GetGroup()->GetGUID() : ObjectGuid::Empty;
 
         LocomotionShard& shard = LocomotionStateStore::GetShard(bot->GetGUID());
 
         // Arrival Check
-        if (distToGoal <= acceptRadius)
+        if (atGoal)
         {
             LocomotionToken tokenToRelease;
             {
                 std::lock_guard<std::mutex> lock(shard.mutex);
                 auto rItr = shard.requests.find(bot->GetGUID());
-                if (rItr != shard.requests.end())
+                if (rItr != shard.requests.end() && rItr->second.map == map)
                 {
                     if (NavigateTransaction::ValidateArrival(rItr->second, owner, goalId, distToGoal, acceptRadius, tokenToRelease))
                     {
@@ -732,7 +997,9 @@ namespace BotMovement
         // Step 1: Snapshot and prepare request under shard state lock
         MovementRequest reqCopy;
         uint64 expectedRequestGen = 0;
+        uint64 obsoleteCommand = 0;
         bool isNewRequest = false;
+        bool ownsLeg = false;
 
         {
             std::lock_guard<std::mutex> lock(shard.mutex);
@@ -742,21 +1009,27 @@ namespace BotMovement
 
             auto rItr = shard.requests.find(bot->GetGUID());
             if (rItr == shard.requests.end() || rItr->second.goalId != goalId || rItr->second.owner != owner ||
-                Dist2d(rItr->second.x, rItr->second.y, x, y) > GOAL_MOVED_YARDS)
+                !(rItr->second.map == map) || rItr->second.groupGuid != groupGuid ||
+                Dist2d(rItr->second.x, rItr->second.y, x, y) > GOAL_MOVED_YARDS ||
+                std::abs(rItr->second.z - z) > SAME_POINT_YARDS || rItr->second.preserveGoalHeight != preserveGoalHeight)
             {
                 isNewRequest = true;
                 expectedRequestGen = LocomotionStateStore::AllocateRequestGenerationLocked(shard, bot->GetGUID());
 
                 MovementRequest& req = shard.requests[bot->GetGUID()];
+                req = MovementRequest{};
                 req.botGuid = bot->GetGUID();
                 req.owner = owner;
+                req.map = map;
                 req.goalId = goalId;
+                req.groupGuid = groupGuid;
                 req.requestGeneration = expectedRequestGen;
                 req.movementCommandId = 0; // Not issued yet
                 req.x = x;
                 req.y = y;
                 req.z = z;
                 req.acceptRadius = acceptRadius;
+                req.preserveGoalHeight = preserveGoalHeight;
                 req.allowMount = allowMount;
                 req.startedAt = now;
                 req.lastCallAt = now;
@@ -774,429 +1047,270 @@ namespace BotMovement
             }
             else
             {
-                rItr->second.lastCallAt = now;
                 rItr->second.acceptRadius = acceptRadius;
                 rItr->second.allowMount = allowMount;
                 expectedRequestGen = rItr->second.requestGeneration;
                 reqCopy = rItr->second;
+                rItr->second.lastCallAt = now;
+                auto const locomotion = shard.locomotion.find(bot->GetGUID());
+                ownsLeg = reqCopy.movementCommandId != 0 && locomotion != shard.locomotion.end() &&
+                    locomotion->second.commandId == reqCopy.movementCommandId &&
+                    locomotion->second.owner == owner && locomotion->second.mode == MoveMode::Navigate;
+            }
+            if (!reqCopy.movementCommandId)
+            {
+                auto const command = shard.locomotion.find(bot->GetGUID());
+                if (command != shard.locomotion.end() && command->second.owner == owner &&
+                    command->second.mode == MoveMode::Navigate)
+                    obsoleteCommand = command->second.commandId;
             }
         }
 
-        // Step 2: Handle First Leg
-        if (isNewRequest)
-        {
-            uint64 previousMovementCommandId = reqCopy.movementCommandId;
-            LocomotionToken token = IssueLeg(bot, reqCopy);
-            if (token.IsValid())
-            {
-                bool committed = false;
-                {
-                    std::lock_guard<std::mutex> lock(shard.mutex);
-                    committed = LocomotionStateStore::CommitNavigateLegLocked(
-                        shard, bot->GetGUID(), expectedRequestGen, goalId, previousMovementCommandId, reqCopy, token);
-                    if (committed && outToken)
-                        *outToken = token;
-                }
-
-                if (!committed)
-                {
-                    Release(bot, token);
-                    return NavStatus::Superseded;
-                }
-                return NavStatus::Moving;
-            }
-            else
-            {
-                // First-leg failure: DO NOT release anything! No token was issued.
-                // Erase own request generation if still current:
-                {
-                    std::lock_guard<std::mutex> lock(shard.mutex);
-                    LocomotionStateStore::EraseRequestIfCurrentLocked(shard, bot->GetGUID(), expectedRequestGen, 0);
-                }
-                return NavStatus::Blocked;
-            }
-        }
-
-        // Step 3: Backtrack state machine
-        float distZ = std::abs(bz - z);
-        if (reqCopy.recoveryMode == RecoveryMode::Backtrack)
-        {
-            float distToBacktrack = Dist2d(bx, by, reqCopy.backtrackX, reqCopy.backtrackY);
-            if (distToBacktrack <= 3.5f)
-            {
-                // Arrived at backtrack safe position! Rebase progress and resume journey toward original goal
-                reqCopy.recoveryMode = RecoveryMode::None;
-                reqCopy.backtrackAttempts = 0;
-                reqCopy.progress.Rebase(distToGoal, distZ, now);
-                uint64 previousMovementCommandId = reqCopy.movementCommandId;
-                LocomotionToken token = IssueLeg(bot, reqCopy);
-                if (token.IsValid())
-                {
-                    bool committed = false;
-                    {
-                        std::lock_guard<std::mutex> lock(shard.mutex);
-                        committed = LocomotionStateStore::CommitNavigateLegLocked(
-                            shard, bot->GetGUID(), expectedRequestGen, goalId, previousMovementCommandId, reqCopy, token);
-                        if (committed && outToken)
-                            *outToken = token;
-                    }
-                    if (!committed)
-                    {
-                        Release(bot, token);
-                        return NavStatus::Superseded;
-                    }
-                    return NavStatus::Moving;
-                }
-            }
-            else if (!bot->isMoving() && (now - reqCopy.lastIssueAt > 1500))
-            {
-                // Stopped early without arriving at backtrack target! Advance candidate.
-                reqCopy.backtrackAttempts++;
-                std::optional<SafePosition> safeTarget;
-                {
-                    std::lock_guard<std::mutex> lock(shard.mutex);
-                    safeTarget = shard.safeHistories[bot->GetGUID()].FindBacktrackTarget(bx, by, bz, bot->GetMapId(), reqCopy.backtrackAttempts);
-                }
-
-                if (safeTarget && reqCopy.backtrackAttempts < 3)
-                {
-                    _stats.backtracks.fetch_add(1, std::memory_order_relaxed);
-                    reqCopy.backtrackX = safeTarget->x;
-                    reqCopy.backtrackY = safeTarget->y;
-                    reqCopy.backtrackZ = safeTarget->z;
-                    uint64 previousMovementCommandId = reqCopy.movementCommandId;
-                    LocomotionToken token = IssueLeg(bot, reqCopy);
-                    if (token.IsValid())
-                    {
-                        bool committed = false;
-                        {
-                            std::lock_guard<std::mutex> lock(shard.mutex);
-                            committed = LocomotionStateStore::CommitNavigateLegLocked(
-                                shard, bot->GetGUID(), expectedRequestGen, goalId, previousMovementCommandId, reqCopy, token);
-                            if (committed && outToken)
-                                *outToken = token;
-                        }
-                        if (!committed)
-                        {
-                            Release(bot, token);
-                            return NavStatus::Superseded;
-                        }
-                    }
-                }
-                else
-                {
-                    _stats.gaveUp.fetch_add(1, std::memory_order_relaxed);
-                    bool erased = false;
-                    {
-                        std::lock_guard<std::mutex> lock(shard.mutex);
-                        erased = LocomotionStateStore::EraseRequestIfCurrentLocked(
-                            shard, bot->GetGUID(), expectedRequestGen, reqCopy.movementCommandId);
-                    }
-                    if (erased)
-                    {
-                        if (reqCopy.movementCommandId != 0)
-                            Release(bot, LocomotionToken{bot->GetGUID(), owner, reqCopy.movementCommandId});
-                        return NavStatus::Stuck;
-                    }
-                    return NavStatus::Superseded;
-                }
-            }
-        }
-
-        // Step 4: Progress evaluation
-        NavRecovery recovery = reqCopy.progress.Update(distToGoal, distZ, now, PROGRESS_RULES);
-
-        // If progress said GiveUp, check if Backtrack candidates exist before giving up!
-        if (recovery == NavRecovery::GiveUp)
-        {
-            if (reqCopy.recoveryMode != RecoveryMode::Backtrack && reqCopy.backtrackAttempts < 3)
-            {
-                std::optional<SafePosition> safeTarget;
-                {
-                    std::lock_guard<std::mutex> lock(shard.mutex);
-                    safeTarget = shard.safeHistories[bot->GetGUID()].FindBacktrackTarget(bx, by, bz, bot->GetMapId(), reqCopy.backtrackAttempts);
-                }
-
-                if (safeTarget)
-                {
-                    _stats.backtracks.fetch_add(1, std::memory_order_relaxed);
-                    reqCopy.recoveryMode = RecoveryMode::Backtrack;
-                    reqCopy.backtrackAttempts++;
-                    reqCopy.backtrackX = safeTarget->x;
-                    reqCopy.backtrackY = safeTarget->y;
-                    reqCopy.backtrackZ = safeTarget->z;
-                    uint64 previousMovementCommandId = reqCopy.movementCommandId;
-                    LocomotionToken token = IssueLeg(bot, reqCopy);
-                    if (token.IsValid())
-                    {
-                        bool committed = false;
-                        {
-                            std::lock_guard<std::mutex> lock(shard.mutex);
-                            committed = LocomotionStateStore::CommitNavigateLegLocked(
-                                shard, bot->GetGUID(), expectedRequestGen, goalId, previousMovementCommandId, reqCopy, token);
-                            if (committed && outToken)
-                                *outToken = token;
-                        }
-                        if (!committed)
-                        {
-                            Release(bot, token);
-                            return NavStatus::Superseded;
-                        }
-                    }
-                }
-                else
-                {
-                    _stats.gaveUp.fetch_add(1, std::memory_order_relaxed);
-                    bool erased = false;
-                    {
-                        std::lock_guard<std::mutex> lock(shard.mutex);
-                        erased = LocomotionStateStore::EraseRequestIfCurrentLocked(
-                            shard, bot->GetGUID(), expectedRequestGen, reqCopy.movementCommandId);
-                    }
-                    if (erased)
-                    {
-                        if (reqCopy.movementCommandId != 0)
-                            Release(bot, LocomotionToken{bot->GetGUID(), owner, reqCopy.movementCommandId});
-                        return NavStatus::Stuck;
-                    }
-                    return NavStatus::Superseded;
-                }
-            }
-            else
-            {
-                _stats.gaveUp.fetch_add(1, std::memory_order_relaxed);
-                bool erased = false;
-                {
-                    std::lock_guard<std::mutex> lock(shard.mutex);
-                    erased = LocomotionStateStore::EraseRequestIfCurrentLocked(
-                        shard, bot->GetGUID(), expectedRequestGen, reqCopy.movementCommandId);
-                }
-                if (erased)
-                {
-                    if (reqCopy.movementCommandId != 0)
-                        Release(bot, LocomotionToken{bot->GetGUID(), owner, reqCopy.movementCommandId});
-                    return NavStatus::Stuck;
-                }
-                return NavStatus::Superseded;
-            }
-        }
-        else if (recovery == NavRecovery::Repath)
-        {
-            _stats.stuckEvents.fetch_add(1, std::memory_order_relaxed);
-            _stats.repaths.fetch_add(1, std::memory_order_relaxed);
-            reqCopy.recoveryMode = RecoveryMode::Repath;
-            reqCopy.detour = false;
-            uint64 previousMovementCommandId = reqCopy.movementCommandId;
-            LocomotionToken token = IssueLeg(bot, reqCopy);
-            if (token.IsValid())
-            {
-                bool committed = false;
-                {
-                    std::lock_guard<std::mutex> lock(shard.mutex);
-                    committed = LocomotionStateStore::CommitNavigateLegLocked(
-                        shard, bot->GetGUID(), expectedRequestGen, goalId, previousMovementCommandId, reqCopy, token);
-                    if (committed && outToken)
-                        *outToken = token;
-                }
-                if (!committed)
-                {
-                    Release(bot, token);
-                    return NavStatus::Superseded;
-                }
-            }
-        }
-        else if (recovery == NavRecovery::DetourLeft || recovery == NavRecovery::DetourRight)
-        {
-            _stats.stuckEvents.fetch_add(1, std::memory_order_relaxed);
-            _stats.detours.fetch_add(1, std::memory_order_relaxed);
-            reqCopy.recoveryMode = (recovery == NavRecovery::DetourLeft) ? RecoveryMode::DetourLeft : RecoveryMode::DetourRight;
-            reqCopy.detour = true;
-            float angle = bot->GetOrientation() + (recovery == NavRecovery::DetourLeft ? 1.047f : -1.047f);
-            reqCopy.detourX = bx + std::cos(angle) * 15.0f;
-            reqCopy.detourY = by + std::sin(angle) * 15.0f;
-            reqCopy.detourZ = ResolveGroundZ(bot, reqCopy.detourX, reqCopy.detourY, bz);
-
-            uint64 previousMovementCommandId = reqCopy.movementCommandId;
-            LocomotionToken token = IssueLeg(bot, reqCopy);
-            if (!token.IsValid())
-            {
-                // Detour issue failed -> escalate to Backtrack
-                std::optional<SafePosition> safeTarget;
-                {
-                    std::lock_guard<std::mutex> lock(shard.mutex);
-                    safeTarget = shard.safeHistories[bot->GetGUID()].FindBacktrackTarget(bx, by, bz, bot->GetMapId(), reqCopy.backtrackAttempts);
-                }
-
-                if (safeTarget && reqCopy.backtrackAttempts < 3)
-                {
-                    _stats.backtracks.fetch_add(1, std::memory_order_relaxed);
-                    reqCopy.recoveryMode = RecoveryMode::Backtrack;
-                    reqCopy.backtrackAttempts++;
-                    reqCopy.backtrackX = safeTarget->x;
-                    reqCopy.backtrackY = safeTarget->y;
-                    reqCopy.backtrackZ = safeTarget->z;
-                    uint64 bPrevCmdId = reqCopy.movementCommandId;
-                    LocomotionToken bToken = IssueLeg(bot, reqCopy);
-                    if (bToken.IsValid())
-                    {
-                        bool committed = false;
-                        {
-                            std::lock_guard<std::mutex> lock(shard.mutex);
-                            committed = LocomotionStateStore::CommitNavigateLegLocked(
-                                shard, bot->GetGUID(), expectedRequestGen, goalId, bPrevCmdId, reqCopy, bToken);
-                            if (committed && outToken)
-                                *outToken = bToken;
-                        }
-                        if (!committed)
-                        {
-                            Release(bot, bToken);
-                            return NavStatus::Superseded;
-                        }
-                    }
-                }
-                else
-                {
-                    _stats.gaveUp.fetch_add(1, std::memory_order_relaxed);
-                    bool erased = false;
-                    {
-                        std::lock_guard<std::mutex> lock(shard.mutex);
-                        erased = LocomotionStateStore::EraseRequestIfCurrentLocked(
-                            shard, bot->GetGUID(), expectedRequestGen, reqCopy.movementCommandId);
-                    }
-                    if (erased)
-                    {
-                        if (reqCopy.movementCommandId != 0)
-                            Release(bot, LocomotionToken{bot->GetGUID(), owner, reqCopy.movementCommandId});
-                        return NavStatus::Stuck;
-                    }
-                    return NavStatus::Superseded;
-                }
-            }
-            else
-            {
-                bool committed = false;
-                {
-                    std::lock_guard<std::mutex> lock(shard.mutex);
-                    committed = LocomotionStateStore::CommitNavigateLegLocked(
-                        shard, bot->GetGUID(), expectedRequestGen, goalId, previousMovementCommandId, reqCopy, token);
-                    if (committed && outToken)
-                        *outToken = token;
-                }
-                if (!committed)
-                {
-                    Release(bot, token);
-                    return NavStatus::Superseded;
-                }
-            }
-        }
-
-        // Check if Detour leg stalled
-        if ((reqCopy.recoveryMode == RecoveryMode::DetourLeft || reqCopy.recoveryMode == RecoveryMode::DetourRight) &&
-            !bot->isMoving() && (now - reqCopy.lastIssueAt > 1500))
-        {
-            std::optional<SafePosition> safeTarget;
-            {
-                std::lock_guard<std::mutex> lock(shard.mutex);
-                safeTarget = shard.safeHistories[bot->GetGUID()].FindBacktrackTarget(bx, by, bz, bot->GetMapId(), reqCopy.backtrackAttempts);
-            }
-
-            if (safeTarget && reqCopy.backtrackAttempts < 3)
-            {
-                _stats.backtracks.fetch_add(1, std::memory_order_relaxed);
-                reqCopy.backtrackAttempts++;
-                reqCopy.recoveryMode = RecoveryMode::Backtrack;
-                reqCopy.backtrackX = safeTarget->x;
-                reqCopy.backtrackY = safeTarget->y;
-                reqCopy.backtrackZ = safeTarget->z;
-                uint64 previousMovementCommandId = reqCopy.movementCommandId;
-                LocomotionToken token = IssueLeg(bot, reqCopy);
-                if (token.IsValid())
-                {
-                    bool committed = false;
-                    {
-                        std::lock_guard<std::mutex> lock(shard.mutex);
-                        committed = LocomotionStateStore::CommitNavigateLegLocked(
-                            shard, bot->GetGUID(), expectedRequestGen, goalId, previousMovementCommandId, reqCopy, token);
-                        if (committed && outToken)
-                            *outToken = token;
-                    }
-                    if (!committed)
-                    {
-                        Release(bot, token);
-                        return NavStatus::Superseded;
-                    }
-                }
-            }
-            else
-            {
-                _stats.gaveUp.fetch_add(1, std::memory_order_relaxed);
-                bool erased = false;
-                {
-                    std::lock_guard<std::mutex> lock(shard.mutex);
-                    erased = LocomotionStateStore::EraseRequestIfCurrentLocked(
-                        shard, bot->GetGUID(), expectedRequestGen, reqCopy.movementCommandId);
-                }
-                if (erased)
-                {
-                    if (reqCopy.movementCommandId != 0)
-                        Release(bot, LocomotionToken{bot->GetGUID(), owner, reqCopy.movementCommandId});
-                    return NavStatus::Stuck;
-                }
-                return NavStatus::Superseded;
-            }
-        }
-
-        // Check if current normal leg completed and next leg needed
-        if (bot->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE && !bot->isMoving())
-        {
-            float legDist = Dist2d(bx, by, reqCopy.legX, reqCopy.legY);
-            if (legDist <= 4.0f && distToGoal > acceptRadius)
-            {
-                uint64 previousMovementCommandId = reqCopy.movementCommandId;
-                LocomotionToken token = IssueLeg(bot, reqCopy);
-                if (token.IsValid())
-                {
-                    bool committed = false;
-                    {
-                        std::lock_guard<std::mutex> lock(shard.mutex);
-                        committed = LocomotionStateStore::CommitNavigateLegLocked(
-                            shard, bot->GetGUID(), expectedRequestGen, goalId, previousMovementCommandId, reqCopy, token);
-                        if (committed && outToken)
-                            *outToken = token;
-                    }
-                    if (!committed)
-                    {
-                        Release(bot, token);
-                        return NavStatus::Superseded;
-                    }
-                    return NavStatus::Moving;
-                }
-            }
-        }
-
-        // Commit updated request state under shard state lock
+        auto const save = [&](NavStatus status)
         {
             std::lock_guard<std::mutex> lock(shard.mutex);
-            auto rItr = shard.requests.find(bot->GetGUID());
-            if (rItr != shard.requests.end() &&
-                NavigateTransaction::IsRequestCurrent(rItr->second, expectedRequestGen, goalId) &&
-                rItr->second.movementCommandId == reqCopy.movementCommandId)
+            auto request = shard.requests.find(bot->GetGUID());
+            if (request == shard.requests.end() ||
+                !NavigateTransaction::IsRequestCurrent(request->second, expectedRequestGen, goalId) ||
+                request->second.movementCommandId != reqCopy.movementCommandId)
+                return NavStatus::Superseded;
+            request->second = reqCopy;
+            if (outToken && reqCopy.movementCommandId != 0)
+                *outToken = {bot->GetGUID(), owner, reqCopy.movementCommandId};
+            return status;
+        };
+
+        Navigation::Recovery& recovery = reqCopy.navigation;
+        auto const trace = [&](Navigation::Status const& before, char const* reason)
+        {
+            Navigation::Trace(*bot, before, recovery.GetStatus(), reason);
+        };
+        Navigation::Mode const mode = Navigation::CurrentMode(*bot);
+        bool const paused = IsExternallyControlled(bot) || mode == Navigation::Mode::Native ||
+            mode == Navigation::Mode::Restricted;
+        if (paused || now - reqCopy.lastCallAt > Navigation::Recovery::RetryInterval)
+        {
+            auto const before = recovery.GetStatus();
+            reqCopy.progress.Hold(now);
+            recovery.Pause(now, mode);
+            trace(before, "movement permission or inactive request");
+        }
+        reqCopy.lastCallAt = now;
+        if (paused)
+            return save(NavStatus::Blocked);
+
+        MotionMaster* motion = bot->GetMotionMaster();
+        auto const stopPointLeg = [&](uint64 commandId)
+        {
+            std::lock_guard<std::mutex> dispatch(LocomotionStateStore::GetDispatchGate(bot->GetGUID()));
             {
-                rItr->second = reqCopy;
-                if (outToken && reqCopy.movementCommandId != 0)
-                    *outToken = LocomotionToken{bot->GetGUID(), owner, reqCopy.movementCommandId};
+                std::lock_guard<std::mutex> lock(shard.mutex);
+                auto command = shard.locomotion.find(bot->GetGUID());
+                auto request = shard.requests.find(bot->GetGUID());
+                if (command == shard.locomotion.end() || command->second.commandId != commandId ||
+                    command->second.owner != owner || command->second.mode != MoveMode::Navigate ||
+                    request == shard.requests.end() || request->second.requestGeneration != expectedRequestGen ||
+                    request->second.movementCommandId != reqCopy.movementCommandId)
+                    return false;
+            }
+            if (motion->GetCurrentMovementGeneratorType() == POINT_MOTION_TYPE && motion->HasLaunchedPlayerPath())
+                bot->StopMoving();
+            return true;
+        };
+        if (obsoleteCommand && !stopPointLeg(obsoleteCommand))
+            return NavStatus::Superseded;
+
+        bool const activeLeg = ownsLeg && motion->GetCurrentMovementGeneratorType() == POINT_MOTION_TYPE &&
+            motion->HasLaunchedPlayerPath();
+        float const distZ = std::abs(bz - z);
+        if (activeLeg)
+        {
+            auto const before = recovery.GetStatus();
+            auto const previousProgress = recovery.LastProgressAt();
+            Navigation::Observe(*bot, recovery, now);
+            trace(before, "committed spline sample");
+            NavSplineWindow const window = CurrentSplineWindow(*bot);
+            bool const cursorAdvanced = reqCopy.legProgress.Observe(bot->movespline->GetId(), window.segment,
+                bot->movespline->timePassed());
+            reqCopy.progress.Update(distToGoal, distZ, now, PROGRESS_RULES,
+                cursorAdvanced && recovery.LastProgressAt() != previousProgress);
+            if (!recovery.InRecovery())
+                return save(NavStatus::Moving);
+
+            if (!stopPointLeg(reqCopy.movementCommandId))
+                return NavStatus::Superseded;
+        }
+
+        PlayerPathResult const lastPath = motion->GetPlayerPathResult();
+        if (ownsLeg && !activeLeg && !lastPath && reqCopy.refusedCommandId != reqCopy.movementCommandId)
+        {
+            auto const before = recovery.GetStatus();
+            reqCopy.refusedCommandId = reqCopy.movementCommandId;
+            recovery.Failure(now, lastPath);
+            trace(before, lastPath.detail);
+        }
+
+        bool const legArrived = ownsLeg && !activeLeg && lastPath && !bot->isMoving() &&
+            motion->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE &&
+            Dist2d(bx, by, reqCopy.legX, reqCopy.legY) <= 4.0f;
+        bool const resumeStagedDetour = legArrived && reqCopy.recoveryMode == RecoveryMode::StagedDetour;
+        if (legArrived)
+        {
+            auto const before = recovery.GetStatus();
+            if (reqCopy.recoveryMode != RecoveryMode::Backtrack)
+                recovery.Reset();
+            reqCopy.recoveryMode = RecoveryMode::None;
+            reqCopy.progress.Rebase(distToGoal, distZ, now);
+            trace(before, "reached approved leg");
+        }
+
+        if (!isNewRequest && ownsLeg && !legArrived && !recovery.InRecovery())
+        {
+            if (reqCopy.progress.Update(distToGoal, distZ, now, PROGRESS_RULES) == NavRecovery::None)
+                return save(NavStatus::Moving);
+            auto const before = recovery.GetStatus();
+            recovery.Suspect(now, Navigation::Cause::TemporaryBlock);
+            trace(before, "issued leg ended before its destination");
+        }
+
+        {
+            auto const before = recovery.GetStatus();
+            if (Navigation::RecheckDynamicObstacle(*bot, recovery, now))
+                trace(before, "recorded dynamic obstruction cleared");
+        }
+
+        auto const beforeRetry = recovery.GetStatus();
+        if (!recovery.StartRetry(now))
+        {
+            trace(beforeRetry, "retry budget exhausted");
+            if (recovery.Exhausted() && beforeRetry.state != Navigation::State::Unreachable)
+                _stats.gaveUp.fetch_add(1, std::memory_order_relaxed);
+            return save(recovery.Exhausted() ? NavStatus::Stuck : NavStatus::Moving);
+        }
+        trace(beforeRetry, "ready to validate new route");
+
+        bool const retry = recovery.InRecovery();
+        reqCopy.recoveryMode = RecoveryMode::None;
+        if (retry)
+        {
+            reqCopy.progress.stage = recovery.GetStatus().attempts;
+            if (reqCopy.progress.stage == 1)
+                _stats.stuckEvents.fetch_add(1, std::memory_order_relaxed);
+            _stats.repaths.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        if (retry && recovery.GetStatus().attempts == Navigation::Recovery::MaxAttempts &&
+            (mode == Navigation::Mode::Walk || mode == Navigation::Mode::Run) &&
+            recovery.GetStatus().cause != Navigation::Cause::DynamicObstacle)
+        {
+            SafePositionHistory history;
+            {
+                std::lock_guard<std::mutex> lock(shard.mutex);
+                auto positions = shard.safeHistories.find(bot->GetGUID());
+                if (positions != shard.safeHistories.end())
+                    history = positions->second;
+            }
+            std::optional<SafePosition> best;
+            float bestDistance = std::numeric_limits<float>::infinity();
+            for (uint32 index = 0; index < 3; ++index)
+            {
+                auto const candidate = history.FindBacktrackTarget(bx, by, bz, map.mapId, index,
+                    map.instanceId, map.phaseMask);
+                if (!candidate)
+                    break;
+                PathGenerator alternative(bot);
+                auto const result = alternative.CalculatePlayerGroundPathVia({candidate->x, candidate->y, candidate->z},
+                    {x, y, z});
+                if (!result)
+                    continue;
+                auto const& points = alternative.GetPath();
+                float length = 0.0f;
+                for (std::size_t point = 1; point < points.size(); ++point)
+                    length += (points[point] - points[point - 1]).length();
+                if (length < bestDistance)
+                {
+                    best = candidate;
+                    bestDistance = length;
+                }
+            }
+            if (best)
+            {
+                reqCopy.recoveryMode = RecoveryMode::Backtrack;
+                reqCopy.backtrackX = best->x;
+                reqCopy.backtrackY = best->y;
+                reqCopy.backtrackZ = best->z;
+                ++reqCopy.backtrackAttempts;
+                _stats.backtracks.fetch_add(1, std::memory_order_relaxed);
             }
         }
 
+        bool const alternate = reqCopy.recoveryMode == RecoveryMode::Backtrack;
+        auto const beforePlan = recovery.GetStatus();
+        recovery.Planning(alternate);
+        trace(beforePlan, alternate ? "compare checked return routes" : "plan from committed position");
+        uint64 const previousCommand = reqCopy.movementCommandId;
+        LocomotionToken const token = IssueLeg(bot, reqCopy, resumeStagedDetour);
+        if (!token)
+        {
+            PlayerPathResult const refusal = motion->GetPlayerPathResult();
+            if (refusal)
+                return save(NavStatus::Blocked);
+            auto const before = recovery.GetStatus();
+            recovery.Failure(now, refusal);
+            trace(before, refusal.detail);
+            if (recovery.Exhausted())
+                _stats.gaveUp.fetch_add(1, std::memory_order_relaxed);
+            return save(recovery.Exhausted() ? NavStatus::Stuck : NavStatus::Moving);
+        }
+
+        auto const beforeLaunch = recovery.GetStatus();
+        bool const stagedDetour = reqCopy.recoveryMode == RecoveryMode::StagedDetour;
+        recovery.Launch(now, alternate || stagedDetour);
+        if (stagedDetour)
+            trace(beforeLaunch, "approved staged detour leg launched");
+        else if (resumeStagedDetour)
+            trace(beforeLaunch, "approved staged detour continuation launched");
+        else
+            trace(beforeLaunch, "approved leg launched");
+        bool committed;
+        {
+            std::lock_guard<std::mutex> lock(shard.mutex);
+            committed = LocomotionStateStore::CommitNavigateLegLocked(shard, bot->GetGUID(), expectedRequestGen,
+                goalId, previousCommand, reqCopy, token);
+            if (committed && outToken)
+                *outToken = token;
+        }
+        if (!committed)
+        {
+            Release(bot, token);
+            return NavStatus::Superseded;
+        }
         return NavStatus::Moving;
     }
 
-    LocomotionToken Follow(Player* bot, MoveOwner owner, Unit* target, float dist, float angle)
+    static bool ValidateMovementTarget(Player* bot, Unit* target)
     {
-        if (!bot || !target || !bot->IsInWorld() || !bot->IsAlive())
-            return {};
+        if (!bot || !target || bot == target)
+            return false;
 
-        if (IsExternallyControlled(bot))
+        PlayerPathRejection rejection = PlayerPathRejection::None;
+        if (!bot->IsInWorld() || !target->IsInWorld() || bot->IsBeingTeleported() ||
+            bot->GetMapId() != target->GetMapId() || !bot->InSamePhase(target->GetPhaseMask()))
+            rejection = PlayerPathRejection::InvalidMap;
+        else if (!bot->IsInMap(target))
+            rejection = PlayerPathRejection::InvalidInstance;
+        else if (!bot->IsAlive() || bot->HasUnitFlag(UNIT_FLAG_DISABLE_MOVE) || IsExternallyControlled(bot))
+            rejection = PlayerPathRejection::InvalidMovementMode;
+
+        if (rejection != PlayerPathRejection::None)
+            bot->GetMotionMaster()->SetPlayerPathResult({rejection});
+        return rejection == PlayerPathRejection::None;
+    }
+
+    LocomotionToken Follow(Player* bot, MoveOwner owner, Unit* target, float dist, float angle,
+        std::optional<float> formationColumnRange)
+    {
+        if (!ValidateMovementTarget(bot, target))
             return {};
 
         bool const differentHeight = std::fabs(bot->GetPositionZ() - target->GetPositionZ()) > 5.0f;
@@ -1226,8 +1340,9 @@ namespace BotMovement
             // Hysteresis deadzone check: if already following same target within 0.5yd and 0.1 rad
             if (rec.owner == owner && rec.mode == MoveMode::Follow && rec.targetGuid == target->GetGUID() &&
                 bot->GetMotionMaster()->GetCurrentMovementGeneratorType() == FOLLOW_MOTION_TYPE &&
+                rec.formationColumnRange == formationColumnRange &&
                 std::fabs(rec.targetDist - dist) <= 0.5f &&
-                std::fabs(rec.targetAngle - angle) <= 0.1f)
+                std::fabs(std::remainder(rec.targetAngle - angle, float(2.0 * M_PI))) <= 0.1f)
             {
                 _stats.redundantSkipped.fetch_add(1, std::memory_order_relaxed);
                 return LocomotionToken{bot->GetGUID(), owner, rec.commandId};
@@ -1240,6 +1355,7 @@ namespace BotMovement
             rec.targetGuid = target->GetGUID();
             rec.targetDist = dist;
             rec.targetAngle = angle;
+            rec.formationColumnRange = formationColumnRange;
             rec.issuedAtMs = NowMs();
             rec.lastUpdateMs = NowMs();
             shard.requests.erase(bot->GetGUID());
@@ -1250,7 +1366,8 @@ namespace BotMovement
         }
 
         ClearAuthorizedMovement(bot);
-        bot->GetMotionMaster()->MoveFollow(target, dist, angle);
+        bot->GetMotionMaster()->MoveFollow(target, dist, angle, MOTION_SLOT_ACTIVE, true, true, true,
+            formationColumnRange);
         _stats.issued.fetch_add(1, std::memory_order_relaxed);
 
         return token;
@@ -1258,10 +1375,7 @@ namespace BotMovement
 
     LocomotionToken Chase(Player* bot, MoveOwner owner, Unit* target, float minRange, float maxRange, float angle)
     {
-        if (!bot || !target || !bot->IsInWorld() || !bot->IsAlive())
-            return {};
-
-        if (IsExternallyControlled(bot))
+        if (!ValidateMovementTarget(bot, target))
             return {};
 
         bool const differentHeight = std::fabs(bot->GetPositionZ() - target->GetPositionZ()) > 5.0f;
@@ -1325,11 +1439,15 @@ namespace BotMovement
             if (angle != 0.0f)
                 chaseAngle = ChaseAngle(angle, 0.5f);
 
-            bot->GetMotionMaster()->MoveChase(target, ChaseRange(minRange, maxRange), chaseAngle);
+            bot->GetMotionMaster()->MoveChase(target, ChaseRange(minRange, maxRange), chaseAngle, true);
+        }
+        else if (angle != 0.0f)
+        {
+            bot->GetMotionMaster()->MoveChase(target, {}, ChaseAngle(angle, 0.5f), true);
         }
         else
         {
-            bot->GetMotionMaster()->MoveChase(target);
+            bot->GetMotionMaster()->MoveChase(target, {}, {}, true);
         }
 
         _stats.issued.fetch_add(1, std::memory_order_relaxed);
@@ -1544,8 +1662,8 @@ namespace BotMovement
     {
         if (!bot || !bot->IsInWorld() || !bot->IsAlive())
             return 0;
-        float wx = 0, wy = 0, wz = 0, distance = 0;
-        RouteWaypoint(bot, x, y, z, wx, wy, wz, &distance);
+        float distance = 0;
+        RouteWaypoints(bot, x, y, z, nullptr, &distance);
         return distance;
     }
 
@@ -1865,19 +1983,89 @@ namespace BotMovement
         float by = bot->GetPositionY();
         float bz = bot->GetPositionZ();
         std::optional<SafePosition> target;
+        MotionMaster* motion = bot->GetMotionMaster();
+        PlayerPathResult const blocked = motion->GetPlayerPathResult();
+        bool const arathi = bot->GetMapId() == MAP_ARATHI_BASIN;
+        bool const checkedWaypoints = arathi || bot->GetMapId() == MAP_WARSONG_GULCH;
 
         LocomotionShard& shard = LocomotionStateStore::GetShard(bot->GetGUID());
         {
             std::lock_guard<std::mutex> lock(shard.mutex);
-            target = shard.safeHistories[bot->GetGUID()].FindBacktrackTarget(bx, by, bz, bot->GetMapId(), 0);
+            MovementMapContext const map = MapContext(*bot);
+            target = shard.safeHistories[bot->GetGUID()].FindBacktrackTarget(bx, by, bz, map.mapId, 0,
+                map.instanceId, map.phaseMask);
         }
 
-        if (!target)
+        auto launchWaypoint = [&](G3D::Vector3 const& point)
+        {
+            if (Dist2d(bx, by, point.x, point.y) <= SAME_POINT_YARDS)
+                return false;
+
+            bool const previousTrust = g_trustGivenZ;
+            g_trustGivenZ = true;
+            std::optional<G3D::Vector3> stagedVia;
+            LocomotionToken const step = MoveToInternal(bot, owner, point.x, point.y, point.z, false,
+                MoveMode::Point, std::nullopt, &stagedVia);
+            g_trustGivenZ = previousTrust;
+            return step.IsValid();
+        };
+        if (target)
+        {
+            _stats.backtracks.fetch_add(1, std::memory_order_relaxed);
+            if (MoveTo(bot, owner, target->x, target->y, target->z, false).IsValid())
+                return true;
+            if (!checkedWaypoints)
+                return false;
+
+            // A recorded position can be around the corner that also blocked the objective route.
+            Movement::PointsArray waypoints;
+            RouteWaypoints(bot, target->x, target->y, target->z, &waypoints);
+            if (std::any_of(waypoints.begin(), waypoints.end(), launchWaypoint))
+                return true;
+        }
+
+        bool const blockedAtFeet = blocked.segment == 0 &&
+            (blocked.obstruction.kind == PlayerPathObstacle::StaticModel ||
+                (blocked.rejection == PlayerPathRejection::InvalidHeight && std::string_view(blocked.detail) == "slope or step"));
+        if (!arathi || !blockedAtFeet || bot->IsSitState() || bot->IsInWater() || motion->HasLaunchedPlayerPath() ||
+            bot->HasUnitMovementFlag(MOVEMENTFLAG_SWIMMING | MOVEMENTFLAG_WATERWALKING))
             return false;
 
-        _stats.backtracks.fetch_add(1, std::memory_order_relaxed);
-        LocomotionToken token = MoveTo(bot, owner, target->x, target->y, target->z, false);
-        return token.IsValid();
+        Map* map = bot->FindMap();
+        if (!map)
+            return false;
+        float const height = bot->GetCollisionHeight();
+        float const tolerance = PlayerTraversal::FallSurfaceTolerance;
+        float const support = map->GetHeight(bot->GetPhaseMask(), bx, by, bz + tolerance, true, height);
+        if (support <= INVALID_HEIGHT || std::abs(support - bz) > tolerance)
+            return false;
+
+        // Step clear of a nearby model before the battleground retries the same assignment.
+        auto tryExit = [&](G3D::Vector3 point)
+        {
+            bot->UpdateAllowedPositionZ(point.x, point.y, point.z);
+            return launchWaypoint(point);
+        };
+        G3D::Vector3 const start{bx, by, bz};
+        G3D::Vector3 const x{4.0f, 0.0f, 0.0f};
+        G3D::Vector3 const y{0.0f, 4.0f, 0.0f};
+        for (G3D::Vector3 const& point : {start + x, start - x, start + y, start - y,
+            start + x + y, start - x + y, start + x - y, start - x - y})
+            if (tryExit(point))
+                return true;
+
+        G3D::Vector3 const chord = blocked.obstruction.end - blocked.obstruction.start;
+        float const horizontal = std::hypot(chord.x, chord.y);
+        if (horizontal > 0.0f)
+        {
+            G3D::Vector3 const flank{-12.0f * chord.y / horizontal, 12.0f * chord.x / horizontal, 0.0f};
+            G3D::Vector3 const center = start + 0.8f * std::min(1.0f, 4.0f / horizontal) * chord;
+            if (tryExit(center + flank) || tryExit(center - flank))
+                return true;
+        }
+
+        motion->SetPlayerPathResult(blocked);
+        return false;
     }
 
     void ApplyMountPolicy(Player* bot, uint32 now)
@@ -1962,12 +2150,23 @@ namespace BotMovement
         if (!bot || !bot->IsInWorld() || !bot->IsAlive())
             return;
 
+        MotionMaster* motion = bot->GetMotionMaster();
+        bool const validatedFall = motion->HasValidatedPlayerFall();
+        bool const landed = FinishLandedFall(bot);
+        if (landed && !bot->IsAlive())
+            return;
+        PlayerPathResult const& failedPath = motion->GetPlayerPathResult();
+        bool const startHeightRefused = IsStartHeightRefusal(failedPath) || IsStartTerrainRefusal(failedPath);
+        bool const recoveredGroundContact = landed && validatedFall && startHeightRefused;
+        if (recoveredGroundContact)
+            motion->SetPlayerPathResult({});
+
         uint32 now = NowMs();
         LocomotionShard& shard = LocomotionStateStore::GetShard(bot->GetGUID());
 
         struct DeferredAction
         {
-            enum class Type { None, ClearAuthorized, AirborneRecover } type = Type::None;
+            enum class Type { None, ClearAuthorized, StopPointRoute, AirborneRecover, GroundContactFall } type = Type::None;
             uint64 expectedCommandId = 0;
             MoveOwner expectedOwner = MoveOwner::None;
             MoveMode expectedMode = MoveMode::Idle;
@@ -2001,6 +2200,56 @@ namespace BotMovement
             // 3. Generator Completion Reconciliation (Mode-aware: Point, Follow, Chase)
             MovementGeneratorType genType = bot->GetMotionMaster()->GetCurrentMovementGeneratorType();
             bool isMoving = bot->isMoving();
+
+            MovementMapContext const map = MapContext(*bot);
+            ObjectGuid const group = bot->GetGroup() ? bot->GetGroup()->GetGUID() : ObjectGuid::Empty;
+            auto cached = shard.nopathCache.find(bot->GetGUID());
+            if (cached != shard.nopathCache.end() && (!(cached->second.map == map) || cached->second.groupGuid != group))
+                shard.nopathCache.erase(cached);
+            if (auto request = shard.requests.find(bot->GetGUID()); request != shard.requests.end())
+            {
+                if (!(request->second.map == map) || request->second.groupGuid != group)
+                    shard.requests.erase(request);
+                else if (recoveredGroundContact && request->second.navigation.GetStatus().cause == Navigation::Cause::InvalidPath)
+                    request->second.navigation.Reset();
+            }
+
+            if (rec.mode == MoveMode::Point && rec.pointMap == map && rec.pointGroup == group)
+            {
+                Navigation::Recovery& recovery = rec.pointNavigation;
+                auto const before = recovery.GetStatus();
+                Navigation::Mode const mode = Navigation::CurrentMode(*bot);
+                if (BotMovement::IsExternallyControlled(bot) || mode == Navigation::Mode::Restricted ||
+                    mode == Navigation::Mode::Native)
+                {
+                    recovery.Pause(now, mode);
+                    Navigation::Trace(*bot, before, recovery.GetStatus(), "point movement paused by core");
+                }
+                else
+                {
+                    PlayerPathResult refusal = motion->GetPlayerPathResult();
+                    if (genType == POINT_MOTION_TYPE && motion->HasLaunchedPlayerPath())
+                    {
+                        Navigation::Observe(*bot, recovery, now);
+                        if (recovery.GetStatus().state == Navigation::State::SuspectedStuck)
+                        {
+                            refusal = {PlayerPathRejection::UnreachableDestination, PATHFIND_NORMAL,
+                                recovery.GetStatus().sample.waypoint - 1, "committed point route stopped making progress"};
+                            deferred = {DeferredAction::Type::StopPointRoute, rec.commandId, rec.owner, rec.mode, rec.state};
+                        }
+                    }
+                    else if (!refusal && before.state == Navigation::State::Monitoring)
+                        recovery.Failure(now, refusal);
+
+                    Navigation::Trace(*bot, before, recovery.GetStatus(), "point sample or traversal refusal");
+                    if (!refusal && recovery.InRecovery() && before.state != recovery.GetStatus().state)
+                        shard.nopathCache[bot->GetGUID()] = {rec.owner, map, rec.destX, rec.destY, rec.destZ,
+                            bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(),
+                            bot->HasUnitMovementFlag(MOVEMENTFLAG_SWIMMING), group, refusal, recovery};
+                }
+            }
+            else
+                rec.pointNavigation.Reset();
 
             MoveOwner oldOwner = rec.owner;
             MoveMode oldMode = rec.mode;
@@ -2039,6 +2288,21 @@ namespace BotMovement
         float by = bot->GetPositionY();
         float bz = bot->GetPositionZ();
         float groundZ = ResolveGroundZ(bot, bx, by, bz);
+        bool wadingGroundContact = false;
+        if (startHeightRefused && bot->GetMapId() == MAP_ARATHI_BASIN && !bot->IsSitState() &&
+            !bot->IsInWater() && !bot->GetTransport() && !bot->GetVehicle() &&
+            bot->movespline->Finalized() && !BotMovement::IsExternallyControlled(bot))
+        {
+            LiquidData const liquid = bot->GetMap()->GetLiquidData(bot->GetPhaseMask(), bx, by, bz,
+                bot->GetCollisionHeight(), {});
+            G3D::Vector3 landing;
+            if ((liquid.Status == LIQUID_MAP_WATER_WALK || liquid.Status == LIQUID_MAP_IN_WATER) &&
+                PlayerTraversal::CheckGroundContactFall(*bot, {bx, by, bz}, landing))
+            {
+                groundZ = landing.z;
+                wadingGroundContact = true;
+            }
+        }
 
         {
             std::lock_guard<std::mutex> lock(shard.mutex);
@@ -2049,34 +2313,51 @@ namespace BotMovement
             if (now - lastSafe >= 500)
             {
                 lastSafe = now;
-                uint32 curMap = bot->GetMapId();
-                if (shard.lastRecordedMap[bot->GetGUID()] != curMap)
+                MovementMapContext const context = MapContext(*bot);
+                if (!(shard.lastRecordedMap[bot->GetGUID()] == context))
                 {
                     shard.safeHistories[bot->GetGUID()].Clear();
-                    shard.lastRecordedMap[bot->GetGUID()] = curMap;
+                    shard.lastRecordedMap[bot->GetGUID()] = context;
                 }
 
                 if (!bot->CanFly() && !bot->IsFlying() && !bot->IsInFlight() &&
                     !bot->IsInWater() && !bot->GetVehicle() && !BotMovement::IsExternallyControlled(bot) &&
                     !bot->IsFalling() && !bot->HasUnitState(UNIT_STATE_JUMPING) &&
-                    std::abs(bz - groundZ) < 2.0f)
+                    !wadingGroundContact && std::abs(bz - groundZ) < 2.0f)
                 {
-                    shard.safeHistories[bot->GetGUID()].Push(bx, by, bz, curMap, now);
+                    shard.safeHistories[bot->GetGUID()].Push(bx, by, bz, context.mapId, now,
+                        context.instanceId, context.phaseMask);
                 }
             }
 
-            // Airborne Watchdog: catch suspended ground bots (>5.0yd above ground, stationary)
+            // Airborne Watchdog: recover suspended ground bots and completed scripted falls.
             uint32& airTime = shard.airborneMs[bot->GetGUID()];
             if (!bot->CanFly() && !bot->IsInFlight() && !bot->IsInWater() && !bot->GetVehicle())
             {
-                bool isSuspended = (bz - groundZ > 5.0f);
-                if (isSuspended && !bot->isMoving())
+                float const gap = bz - groundZ;
+                bool const falling = bot->IsFalling();
+                bool const rejectedStart = IsStartHeightRefusal(failedPath);
+                float const height = bot->GetCollisionHeight();
+                float const contactLimit = rejectedStart && bot->GetMapId() == MAP_WARSONG_GULCH ?
+                    std::max(height, PlayerTraversal::GroundContactFallMaxDrop) : height;
+                bool const groundContact = gap <= contactLimit && gap > PlayerTraversal::FallSurfaceTolerance &&
+                    (falling || bot->Unit::IsFalling() || (!bot->IsSitState() &&
+                        ((gap >= PlayerTraversal::PathEndpointHeightTolerance && rejectedStart) ||
+                            IsStartTerrainRefusal(failedPath) || wadingGroundContact)));
+                bool const isSuspended = groundContact || gap > PlayerTraversal::GroundContactFallMaxDrop ||
+                    (falling && gap > 0.1f);
+                bool const splineFinished = bot->movespline->Finalized()
+                    && !bot->HasUnitState(UNIT_STATE_JUMPING);
+                if (isSuspended && splineFinished && (!bot->isMoving() || falling || groundContact))
                 {
                     airTime += diff;
                     if (airTime >= 1500)
                     {
-                        deferred.type = DeferredAction::Type::AirborneRecover;
+                        deferred.type = groundContact ? DeferredAction::Type::GroundContactFall : DeferredAction::Type::AirborneRecover;
                         deferred.expectedCommandId = rec.commandId;
+                        deferred.expectedOwner = rec.owner;
+                        if (groundContact)
+                            airTime = 0;
                     }
                 }
                 else
@@ -2091,7 +2372,8 @@ namespace BotMovement
         }
 
         // Step 3: Execute Deferred Actions under Dispatch Gate with Generation Revalidation
-        if (deferred.type == DeferredAction::Type::ClearAuthorized)
+        if (deferred.type == DeferredAction::Type::ClearAuthorized ||
+            deferred.type == DeferredAction::Type::StopPointRoute)
         {
             std::lock_guard<std::mutex> dispatchLock(LocomotionStateStore::GetDispatchGate(bot->GetGUID()));
             bool stillStale = false;
@@ -2106,10 +2388,19 @@ namespace BotMovement
             }
             if (stillStale)
             {
-                ClearAuthorizedMovement(bot);
+                if (deferred.type == DeferredAction::Type::StopPointRoute)
+                {
+                    Navigation::Mode const mode = Navigation::CurrentMode(*bot);
+                    if (mode != Navigation::Mode::Restricted && mode != Navigation::Mode::Native &&
+                        bot->GetMotionMaster()->GetCurrentMovementGeneratorType() == POINT_MOTION_TYPE)
+                        bot->StopMoving();
+                }
+                else
+                    ClearAuthorizedMovement(bot);
             }
         }
-        else if (deferred.type == DeferredAction::Type::AirborneRecover)
+        else if (deferred.type == DeferredAction::Type::GroundContactFall ||
+            deferred.type == DeferredAction::Type::AirborneRecover)
         {
             std::lock_guard<std::mutex> dispatchLock(LocomotionStateStore::GetDispatchGate(bot->GetGUID()));
             bool stillAirborne = false;
@@ -2119,18 +2410,46 @@ namespace BotMovement
                 if (cur.commandId == deferred.expectedCommandId)
                     stillAirborne = true;
             }
-            if (stillAirborne)
+            if (stillAirborne && deferred.type == DeferredAction::Type::GroundContactFall)
+            {
+                if (bot->IsMounted() && startHeightRefused && !bot->IsSitState() && !IsExternallyControlled(bot) &&
+                    !bot->IsMovementPreventedByCasting() && !bot->GetTransport())
+                {
+                    // The native fall requires a dismount. Confirm support and clearance before changing mount state.
+                    G3D::Vector3 landing;
+                    if (PlayerTraversal::CheckGroundContactFall(*bot, {bx, by, bz}, landing))
+                        RequestDismountInternal(bot, deferred.expectedOwner, DismountReason::Obstacle);
+                }
+                PlayerPathResult const result = motion->MovePlayerGroundContactFall();
+                if (!result)
+                    LOG_DEBUG("movement.playerbots", "Ground contact refused for {} reason={} detail={}", bot->GetGUID().ToString(),
+                        PlayerPathRejectionName(result.rejection), result.detail);
+            }
+            else if (stillAirborne)
             {
                 ClearAuthorizedMovement(bot);
-                bot->GetMotionMaster()->MoveFall();
+                motion->MoveFall();
             }
         }
 
-        // Step 4: Evaluate and apply mount policy atomically under serialized dispatch gate
-        ApplyMountPolicy(bot, now);
-
-        // Step 5: Resolve any pending mount cast
+        // Step 4: Resolve any pending mount cast
         ResolveMountCast(bot);
+
+        // Step 5: Evaluate and apply mount policy atomically under serialized dispatch gate
+        ApplyMountPolicy(bot, now);
+    }
+
+    Navigation::Status GetFollowRecovery(Player const* bot, MoveOwner owner, ObjectGuid target)
+    {
+        if (!bot)
+            return {};
+        LocomotionShard& shard = LocomotionStateStore::GetShard(bot->GetGUID());
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        auto command = shard.locomotion.find(bot->GetGUID());
+        if (command == shard.locomotion.end() || command->second.owner != owner ||
+            command->second.mode != MoveMode::Follow || command->second.targetGuid != target)
+            return {};
+        return Navigation::TargetedStatus(*bot, target.GetRawValue());
     }
 
     std::string Describe(Player* bot)
@@ -2156,10 +2475,25 @@ namespace BotMovement
         uint64 navGoal = rItr != shard.requests.end() ? rItr->second.goalId : 0;
         uint8 navStage = rItr != shard.requests.end() ? rItr->second.progress.stage : 0;
         uint32 btAttempts = rItr != shard.requests.end() ? rItr->second.backtrackAttempts : 0;
+        PlayerPathResult const result = bot->GetMotionMaster()->GetPlayerPathResult();
+        NavSplineWindow const window = CurrentSplineWindow(*bot);
+        Navigation::Status recovery = Navigation::TargetedStatus(*bot);
+        if (mode == MoveMode::Navigate && rItr != shard.requests.end())
+            recovery = rItr->second.navigation.GetStatus();
+        else if (mode == MoveMode::Point)
+            recovery = lItr->second.pointNavigation.GetStatus();
+        else if (mode == MoveMode::Idle)
+        {
+            if (auto const cached = shard.nopathCache.find(bot->GetGUID()); cached != shard.nopathCache.end())
+                recovery = cached->second.recovery.GetStatus();
+        }
 
         return Acore::StringFormat(
             "cmdId={} owner={} mode={} state={} gen={} extCtrl={} target={} ranges=[{:.1f}, {:.1f}, ang={:.2f}] "
-            "mountState={} pendingSpell={} cdLeft={}ms dismountReason={} navGoal={} navStage={} btAttempts={}",
+            "mountState={} pendingSpell={} cdLeft={}ms dismountReason={} navGoal={} navStage={} btAttempts={} "
+            "pathResult={} pathType={} pathSegment={} pathDetail='{}' splineActive={} "
+            "splineId={} splineSegment={} nextWaypoint={} lookaheadWaypoint={} splineElapsedMs={} "
+            "recovery={} cause={} retries={} waypointDistance={:.2f} deviation={:.2f} movementMode={}",
             cmdId, MoveOwnerName(owner), MoveModeName(mode), LocomotionStateName(state),
             uint32(bot->GetMotionMaster()->GetCurrentMovementGeneratorType()),
             IsExternallyControlled(bot),
@@ -2168,7 +2502,12 @@ namespace BotMovement
             lItr != shard.locomotion.end() ? lItr->second.chaseMaxRange : 0.0f,
             lItr != shard.locomotion.end() ? lItr->second.chaseAngle : 0.0f,
             MountStateName(mState), pendingSpell, cooldownLeft, DismountReasonName(dReason),
-            navGoal, navStage, btAttempts);
+            navGoal, navStage, btAttempts, PlayerPathRejectionName(result.rejection), uint32(result.pathType),
+            result.segment, result.detail, bot->GetMotionMaster()->HasLaunchedPlayerPath(),
+            window.segment >= 0 ? bot->movespline->GetId() : 0, window.segment, window.waypoint,
+            window.lookahead, window.segment >= 0 ? bot->movespline->timePassed() : 0,
+            Navigation::StateName(recovery.state), Navigation::CauseName(recovery.cause), uint32(recovery.attempts),
+            recovery.sample.distance, recovery.sample.deviation, uint32(recovery.sample.mode));
     }
 
     std::string DescribeHistory(Player* bot)

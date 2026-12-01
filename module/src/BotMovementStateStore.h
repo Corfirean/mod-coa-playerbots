@@ -19,7 +19,7 @@ struct LocomotionShard
     std::unordered_map<ObjectGuid, MovementRequest> requests;
     std::unordered_map<ObjectGuid, SafePositionHistory> safeHistories;
     std::unordered_map<ObjectGuid, uint32> lastSafeCheck;
-    std::unordered_map<ObjectGuid, uint32> lastRecordedMap;
+    std::unordered_map<ObjectGuid, MovementMapContext> lastRecordedMap;
     std::unordered_map<ObjectGuid, uint32> airborneMs;
     std::unordered_map<ObjectGuid, HistoryBuffer> histories;
     std::unordered_map<ObjectGuid, NopathCacheEntry> nopathCache;

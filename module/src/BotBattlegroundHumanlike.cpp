@@ -16,6 +16,7 @@
 #include "Player.h"
 #include "Pet.h"
 #include "PathGenerator.h"
+#include "PlayerNavigationRecovery.h"
 #include "Group.h"
 #include "Spell.h"
 #include "SpellInfo.h"
@@ -69,6 +70,7 @@ struct State
     bool alive = true, controlled = false, casting = false, searching = false;
     bool queuedRecovery = false;
     bool preciseGoal = false;
+    bool useObjectiveCenter = false;
     uint32 nativeTeam = 0, bgTeam = 0, actualTeam = 0, faction = 0, petFaction = 0, group = 0;
     bool gmOn = false, pvp = false;
     Interaction interaction;
@@ -384,48 +386,94 @@ bool Move(Player* bot, State& state, Point goal, uint32 now, bool precise = fals
     }
     if (MountForTask(bot, state, goal, false))
         return true;
-    Point destination = precise ? goal : Formation(goal, state.spawn, state.seed, Distance(PointOf(bot), goal));
+    Point const& assigned = state.assignment.goal;
+    bool const warsongSupport = bot->GetMapId() == MAP_WARSONG_GULCH && state.assignment.intent == Intent::Support;
+    bool const formationObjective = !precise && (state.assignment.node >= 0 || warsongSupport) &&
+        goal.x == assigned.x && goal.y == assigned.y && goal.z == assigned.z;
+    Point destination = precise || (formationObjective && state.useObjectiveCenter) ?
+        goal : Formation(goal, state.spawn, state.seed, Distance(PointOf(bot), goal));
     bot->UpdateAllowedPositionZ(destination.x, destination.y, destination.z);
     if (!std::isfinite(destination.z))
         return false;
     if (now < state.nextMoveAt && state.preciseGoal == precise && Distance(destination, state.lastGoal) < 3)
         return true;
     BotMovement::ForceStopOwner(bot, MoveOwner::Combat);
-    NavStatus result = BotMovement::Navigate(bot, MoveOwner::Battleground,
-        TravelGoal(state.instance, state.assignment.squad, precise) ^ (uint64(state.moveRevision) << 16),
-        destination.x, destination.y, destination.z,
-        precise ? 1.5f : 4.0f, nullptr, !Carrier(bot));
+    auto navigate = [&](Point const& point)
+    {
+        return BotMovement::Navigate(bot, MoveOwner::Battleground,
+            TravelGoal(state.instance, state.assignment.squad, precise) ^ (uint64(state.moveRevision) << 16),
+            point.x, point.y, point.z, precise ? 1.5f : 4.0f, nullptr, !Carrier(bot));
+    };
+    NavStatus result = navigate(destination);
+    if (formationObjective && Distance(destination, goal) > 0.0f &&
+        (result == NavStatus::Blocked || result == NavStatus::Stuck))
+    {
+        PlayerPathRejection const rejection = bot->GetMotionMaster()->GetPlayerPathResult().rejection;
+        if (rejection == PlayerPathRejection::IncompletePath || rejection == PlayerPathRejection::UnreachableDestination
+            || (warsongSupport && rejection == PlayerPathRejection::NoPath))
+        {
+            // A lateral slot can project onto disconnected ground beside the objective.
+            // Keep the assignment and request a fully validated route to its native center.
+            state.useObjectiveCenter = true;
+            ++state.moveRevision;
+            destination = goal;
+            bot->UpdateAllowedPositionZ(destination.x, destination.y, destination.z);
+            result = navigate(destination);
+        }
+    }
     state.lastGoal = destination;
     state.preciseGoal = precise;
     state.nextMoveAt = now + 1000;
     ++state.paths;
-    if (result == NavStatus::Stuck || result == NavStatus::Blocked)
+    bool const blocked = result == NavStatus::Stuck || result == NavStatus::Blocked;
+    if (blocked)
     {
         ++state.failures;
         ++state.navigationFailures;
         ObserveNavigationFailure(bot, state, now);
+    }
+    else
+        state.navigationFailures = 0;
+
+    // Combat can replace a rejected leg before Navigate exhausts its retries.
+    bool stalledAtModel = false;
+    if (result == NavStatus::Moving && formationObjective
+        && bot->GetMapId() == MAP_ARATHI_BASIN && !bot->IsInCombat() && !bot->IsSitState()
+        && now - state.lastProgress >= Movement::PlayerNavigation::Recovery::StallInterval)
+    {
+        MotionMaster const* motion = bot->GetMotionMaster();
+        PlayerPathResult const refusal = motion->GetPlayerPathResult();
+        stalledAtModel = !motion->HasLaunchedPlayerPath() && refusal.rejection == PlayerPathRejection::CollisionFailure
+            && refusal.segment == 0 && refusal.obstruction.kind == PlayerPathObstacle::StaticModel;
+    }
+    if (blocked || stalledAtModel)
+    {
         if (now - state.recoveryWindow >= 60000)
         {
             state.recoveryWindow = now;
             state.recoveriesInWindow = 0;
         }
-        if (state.status == STATUS_IN_PROGRESS && state.navigationFailures >= 3
-            && state.recoveriesInWindow < 2 && BotMovement::BacktrackToSafePosition(bot, MoveOwner::Battleground))
+        if (state.status == STATUS_IN_PROGRESS && (state.navigationFailures >= 3 || stalledAtModel)
+            && state.recoveriesInWindow < 2)
         {
-            ++state.backtracks;
-            ++state.recoveriesInWindow;
-            ++state.moveRevision;
-            state.navigationFailures = 0;
-            state.recoveryUntil = now + 4000;
-            state.nextMoveAt = 0;
-            state.reason = "backtrack";
-            return true;
+            bool const moved = BotMovement::BacktrackToSafePosition(bot, MoveOwner::Battleground);
+            bool const checkedWaypoints = bot->GetMapId() == MAP_WARSONG_GULCH || bot->GetMapId() == MAP_ARATHI_BASIN;
+            state.recoveriesInWindow += moved || checkedWaypoints;
+            if (moved)
+            {
+                ++state.backtracks;
+                ++state.moveRevision;
+                state.navigationFailures = 0;
+                state.recoveryUntil = now + 4000;
+                state.nextMoveAt = 0;
+                state.reason = "backtrack";
+                return true;
+            }
         }
-        state.reason = "stuck";
-        return false;
     }
-    state.navigationFailures = 0;
-    return true;
+    if (blocked)
+        state.reason = "stuck";
+    return !blocked;
 }
 
 bool SafeStagingPath(Player* bot, Point& goal, char const*& block)
@@ -1024,6 +1072,7 @@ bool BotBattlegroundHumanlike::Update(Player* bot, uint32 diff)
         ++state.switches;
         state.assignedAt = now;
         state.nextMoveAt = 0;
+        state.useObjectiveCenter = false;
         state.focus.Clear();
         state.pursuitAt = 0;
         bool urgent = planned.intent == Intent::Carry || planned.intent == Intent::Escort
