@@ -7,25 +7,31 @@ namespace
 {
     EncounterConfig _cfg;
 
-    bool ReadBoolOption(char const* suffix, bool def)
+    template<class T>
+    T ReadOption(char const* suffix, T def)
     {
         std::string keyA = std::string("BotAI.DynamicEncounters.") + suffix;
         std::string keyB = std::string("CoaBots.DynamicEncounters.") + suffix;
-        return sConfigMgr->GetOption<bool>(keyA, sConfigMgr->GetOption<bool>(keyB, def));
+        if (!sConfigMgr->GetOption<std::string>(keyA, "", false).empty())
+            return sConfigMgr->GetOption<T>(keyA, def);
+        if (!sConfigMgr->GetOption<std::string>(keyB, "", false).empty())
+            return sConfigMgr->GetOption<T>(keyB, def);
+        return def;
+    }
+
+    bool ReadBoolOption(char const* suffix, bool def)
+    {
+        return ReadOption(suffix, def);
     }
 
     uint32 ReadUIntOption(char const* suffix, uint32 def)
     {
-        std::string keyA = std::string("BotAI.DynamicEncounters.") + suffix;
-        std::string keyB = std::string("CoaBots.DynamicEncounters.") + suffix;
-        return sConfigMgr->GetOption<uint32>(keyA, sConfigMgr->GetOption<uint32>(keyB, def));
+        return ReadOption(suffix, def);
     }
 
     float ReadFloatOption(char const* suffix, float def)
     {
-        std::string keyA = std::string("BotAI.DynamicEncounters.") + suffix;
-        std::string keyB = std::string("CoaBots.DynamicEncounters.") + suffix;
-        return sConfigMgr->GetOption<float>(keyA, sConfigMgr->GetOption<float>(keyB, def));
+        return ReadOption(suffix, def);
     }
 }
 

@@ -494,18 +494,18 @@ CoaBots.RestrictExpansionZones = 2
 #        Description: Per-encounter enable flags for all 13 encounter types.
 #        Default:     1
 #
-#    BotAI.DynamicEncounters.MaxGlobalActive / MaxActivePerMap / MaxActiveNearPlayer
+#    BotAI.DynamicEncounters.MaxGlobalActive / MaxMapActive / MaxPerPlayerActive
 #        Description: Global, per-map, and per-real-player active encounter caps.
 #        Default:     12 / 4 / 1
 #
-#    BotAI.DynamicEncounters.ThinkIntervalMs / RareScanIntervalMs
+#    BotAI.DynamicEncounters.ThinkIntervalMs / RareHunter.ScanIntervalMs
 #        Description: Staggered evaluation cadence for the director and rare creature scans.
 #        Default:     5000 / 20000
 #
-#    BotAI.DynamicEncounters.PlayerCooldownSec / PlayerHostileCooldownSec / BotCooldownSec
+#    BotAI.DynamicEncounters.PersonalCooldownSec / BotCooldownSec
 #        Description: Cooldowns (seconds) preventing a real player or bot from being repeatedly
 #                     selected for encounters.
-#        Default:     900 / 1500 / 600
+#        Default:     900 / 600
 #
 #    BotAI.DynamicEncounters.Narrator.Enable / PlayerCooldownSec / BotCooldownSec
 #        Description: Optional atmospheric messages and contextual bot lines (/say, /yell, /emote).
@@ -555,14 +555,10 @@ BotAI.DynamicEncounters.Narrator.PlayerCooldownSec = 120
 BotAI.DynamicEncounters.Narrator.BotCooldownSec = 45
 BotAI.DynamicEncounters.Narrator.MaxDistanceYards = 45
 
-BotAI.DynamicEncounters.BountyHunter.KillScore = 25
-BotAI.DynamicEncounters.BountyHunter.Threshold = 75
-BotAI.DynamicEncounters.BountyHunter.DecayPerMinute = 2
 BotAI.DynamicEncounters.BountyHunter.CooldownSec = 1800
 
 BotAI.DynamicEncounters.Nemesis.TtlSec = 3600
-BotAI.DynamicEncounters.Nemesis.DecayIntervalSec = 300
-BotAI.DynamicEncounters.Nemesis.MinGrudgeScore = 10
+BotAI.DynamicEncounters.Nemesis.MinGrudgeScore = 1
 
 BotAI.DynamicEncounters.Caravan.MinMembers = 2
 BotAI.DynamicEncounters.Caravan.MaxMembers = 5
@@ -573,91 +569,22 @@ BotAI.DynamicEncounters.RivalAdventuringParty.MaxMembers = 5
 BotAI.DynamicEncounters.RareHunter.MaxBots = 3
 
 BotAI.DynamicEncounters.MysteryEncounter.ChancePermil = 15
-BotAI.DynamicEncounters.MysteryEncounter.CooldownSec = 1200
 BotAI.DynamicEncounters.MysteryEncounter.MorphDisplayId = 0
 BotAI.DynamicEncounters.MysteryEncounter.RuneGameObjectEntry = 0
 BotAI.DynamicEncounters.MysteryEncounter.SpellVisualId = 0
 
-###################################################################################################
-# Bot strength scaling (dungeons and raids)
-#
-#    Bots play with the gear and the rotation of a bot, which is weaker than a person at the same character. Instead of weakening
-#    the creatures, the bots get a configurable help while they are in dungeons and raids. Pets, totems and guardians of a bot count
-#    as the bot. The multipliers stack on top of the group scaling of the content scaling module. Scripted lethal mechanics
-#    (instant kills, percentage damage, huge scripted hits) are not scaled.
-#
-#    CoaBots.Scaling.Enable        Switch for everything below. Default 1.
-#    CoaBots.Scaling.Dungeons      Apply in 5-player dungeons. Default 1.
-#    CoaBots.Scaling.Raids         Apply in raids. Default 1.
-#    CoaBots.Scaling.Battlegrounds Apply in battlegrounds and arenas. Default 0.
-#    CoaBots.Scaling.World         Apply in the open world. Default 0.
-#    CoaBots.Scaling.DamageDone    Damage a bot deals to creatures (1 = unchanged). Default 1, range 0.1 to 10.
-#    CoaBots.Scaling.HealingDone   Healing a bot casts (1 = unchanged). Default 1, range 0.1 to 10.
-#    CoaBots.Scaling.DamageTaken   Damage creatures deal to a bot (below 1 = bots take less). Default 1, range 0.1 to 10.
-#    CoaBots.Scaling.TankThreat    Threat a bot tank generates (1 = unchanged). Default 1, range 1 to 10.
-#    CoaBots.Scaling.BossTuning    Extra multipliers for a few Wrath bosses that level 60 bots could not beat otherwise (Loken, Drakkari
-#                                  Elemental, Colossus and Gal'darah). Default 0.
-#
-#    Reloadable with .reload config (takes effect within a few seconds).
-###################################################################################################
-
-CoaBots.Scaling.Enable = 1
-CoaBots.Scaling.Dungeons = 1
-CoaBots.Scaling.Raids = 1
-CoaBots.Scaling.Battlegrounds = 0
-CoaBots.Scaling.World = 0
-CoaBots.Scaling.DamageDone = 1
-CoaBots.Scaling.HealingDone = 1
-CoaBots.Scaling.DamageTaken = 1
-CoaBots.Scaling.TankThreat = 1
-CoaBots.Scaling.BossTuning = 0
-
-
-###################################################################################################
-# Experimental population scheduling. All optimization switches stay off until runtime qualification.
-# Metrics include pooled histogram bins in microseconds; scopes are inclusive, not additive.
-CoaBots.Perf.Enable = 0
-CoaBots.Perf.Detailed = 1
-CoaBots.Perf.ProfileCombat = 0
-World.Performance.EntitySampleRate = 0
-World.Performance.DirectRankLookup = 0
-World.Performance.InterleaveWorldObjects = 0
-World.Performance.FilterSpellCandidates = 0
-CoaBots.Perf.OutputDir = "bot-performance"
-
-CoaBots.Spells.OptimizeRankLookup = 0
-CoaBots.Spells.LazyCleanseScan = 0
-CoaBots.Spells.CacheLearnedRanks = 0
-
-# Warcraft Reborn realms only: cast the Reborn version of a spell (its id + 1100000) when the bot knows it, the stock one otherwise.
-# The Reborn versions are the ones a Reborn player casts (their costs, cast times, stance requirements and scripts are the realm's
-# own; several stock spells carry odd stance masks and cooldowns). Set to 0 to cast the stock spell whenever the bot knows both.
-CoaBots.Spells.PreferRebornTwins = 1
-CoaBots.Scheduling.Enable = 0
-CoaBots.Scheduling.Adaptive = 0
-CoaBots.Scheduling.IdleIntervalMs = 200
-CoaBots.Scheduling.SoloIntervalMs = 500
-CoaBots.Scheduling.FarIdleIntervalMs = 0
-CoaBots.Scheduling.DamageWake = 1
-
-# Admission budgets for background work, in microseconds per world update.
-# Combat and avoidance are never deferred. A single operation may exceed its budget.
-CoaBots.Budgets.Enable = 0
-CoaBots.Budgets.PlannerUs = 3000
-CoaBots.Budgets.ScanUs = 2000
-CoaBots.Budgets.NavigationUs = 4000
-
-
-CoaBots.Navigation.ReuseValidatedPath = 0
-
-###################################################################################################
-# SCRIPTED DUNGEON RUNS (experimental)
-#
-#    CoaBots.Dungeon.UseRoster     With auto-dungeon mode, bot groups follow a prepared list of bosses and objectives for each dungeon and
-#                                  perform its scripted parts (levers, conversations, escorts, waves). It includes shortcuts such as moving
-#                                  the group to a target it cannot walk to. Default 0 (off: the group goes from boss to boss).
-#
-#    Needs a world server restart.
-###################################################################################################
-
-CoaBots.Dungeon.UseRoster = 0
+BotAI.DynamicEncounters.Caravan.TimeoutSec = 240
+BotAI.DynamicEncounters.MysteryEncounter.CooldownSec = 3600
+BotAI.DynamicEncounters.BountyHunter.KillScore = 35
+BotAI.DynamicEncounters.BountyHunter.Threshold = 100
+BotAI.DynamicEncounters.BountyHunter.DecayPerMinute = 2
+BotAI.DynamicEncounters.Nemesis.DecayIntervalSec = 900
+CoaBots.Economy.MaxAuctionTripYards = 6000
+CoaBots.Economy.BagsFullFreeSlots = 3
+CoaBots.Economy.PotionTarget = 5
+CoaBots.AutoDungeon.AllowNoHealer = 0
+CoaBots.BattlegroundAI.Log = 0
+CoaBots.BattlegroundAI.Humanlike.Enable = 1
+CoaBots.BattlegroundAI.Humanlike.Seed = 0
+CoaBots.ExcludedBotRaces = ""
+CoaBots.Training.TankbusterSpellId = 686

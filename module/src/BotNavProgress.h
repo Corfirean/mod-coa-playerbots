@@ -50,6 +50,48 @@ enum class NavRecovery : uint8
     GiveUp,
 };
 
+struct NavSplineWindow
+{
+    int32 segment = -1;
+    int32 waypoint = -1;
+    int32 lookahead = -1;
+
+    static NavSplineWindow FromIndices(int32 current, int32 first, int32 last)
+    {
+        if (current < first || current >= last)
+            return {};
+
+        int32 const waypoint = current - first + 1;
+        return {waypoint - 1, waypoint, std::min(waypoint + 1, last - first)};
+    }
+};
+
+struct NavSplineCursor
+{
+    uint32 id = 0;
+    int32 segment = -1;
+    int32 elapsed = 0;
+
+    bool Observe(uint32 splineId, int32 currentSegment, int32 elapsedMs)
+    {
+        if (currentSegment < 0 || elapsedMs < 0)
+            return false;
+
+        if (segment < 0 || id != splineId)
+        {
+            *this = {splineId, currentSegment, elapsedMs};
+            return false;
+        }
+
+        if (currentSegment < segment || elapsedMs <= elapsed)
+            return false;
+
+        segment = currentSegment;
+        elapsed = elapsedMs;
+        return true;
+    }
+};
+
 struct NavProgress
 {
     float best2d = 0.0f;              // closest ground distance reached so far to final goal
@@ -121,49 +163,11 @@ struct NavProgress
             lastGoalProgressAt += delta;
     }
 
-    void RecordCell(float bx, float by, float quantum)
+    NavRecovery Update(float dist2d, float distZ, uint32 now, NavProgressRules const& rules, bool advancedOnLeg = false)
     {
-        if (quantum <= 0.0f)
-            return;
-        int32 cx = static_cast<int32>(std::floor(bx / quantum));
-        int32 cy = static_cast<int32>(std::floor(by / quantum));
-
-        if (cellCount > 0)
-        {
-            uint8 lastIdx = (cellHead + 3u) % 4u;
-            if (recentCellX[lastIdx] == cx && recentCellY[lastIdx] == cy)
-                return;
-
-            for (uint8 i = 0; i < cellCount; ++i)
-            {
-                uint8 idx = (cellHead + 4u - 1u - i) % 4u;
-                if (recentCellX[idx] == cx && recentCellY[idx] == cy)
-                {
-                    if (cellRevisits < 255)
-                        ++cellRevisits;
-                    if (cellRevisits >= 3)
-                        oscillatingArea = true;
-                    break;
-                }
-            }
-        }
-
-        recentCellX[cellHead] = cx;
-        recentCellY[cellHead] = cy;
-        cellHead = (cellHead + 1u) % 4u;
-        if (cellCount < 4u)
-            ++cellCount;
-    }
-
-    NavRecovery UpdateRoute(float goalDist2d, float goalDistZ, float legDist2d, float legDistZ,
-                            float bx, float by, uint32 now, NavProgressRules const& rules)
-    {
-        if (lastGoalProgressAt == 0)
-            lastGoalProgressAt = lastProgressAt;
-
-        bool closer = goalDist2d < best2d - rules.progressYards;
-        bool climbed = goalDistZ < bestDz - rules.climbYards;
-        if (closer || climbed)
+        bool closer = dist2d < best2d - rules.progressYards;
+        bool climbed = distZ < bestDz - rules.climbYards;
+        if (closer || climbed || advancedOnLeg)
         {
             best2d = std::min(best2d, goalDist2d);
             bestDz = std::min(bestDz, goalDistZ);

@@ -2,6 +2,7 @@
 #define COA_PLAYERBOTS_BOT_MOVEMENT_PRIMITIVES_H
 
 #include "BotNavProgress.h"
+#include "PlayerNavigationRecovery.h"
 #include "Define.h"
 #include "MotionMaster.h"
 #include "ObjectGuid.h"
@@ -281,6 +282,7 @@ enum class RecoveryMode : uint8
     DetourRight,
     Backtrack,
     Failed,
+    StagedDetour,
 };
 
 // =============================================================================
@@ -353,6 +355,18 @@ private:
     size_t _count = 0;
 };
 
+struct MovementMapContext
+{
+    uint32 mapId = 0;
+    uint32 instanceId = 0;
+    uint32 phaseMask = 0;
+
+    bool operator==(MovementMapContext const& other) const
+    {
+        return mapId == other.mapId && instanceId == other.instanceId && phaseMask == other.phaseMask;
+    }
+};
+
 struct SafePosition
 {
     float x = 0.0f;
@@ -360,6 +374,8 @@ struct SafePosition
     float z = 0.0f;
     uint32 mapId = 0;
     uint32 timeMs = 0;
+    uint32 instanceId = 0;
+    uint32 phaseMask = 0;
 };
 
 class SafePositionHistory
@@ -367,12 +383,13 @@ class SafePositionHistory
 public:
     static constexpr size_t CAPACITY = 16;
 
-    void Push(float x, float y, float z, uint32 mapId, uint32 now)
+    void Push(float x, float y, float z, uint32 mapId, uint32 now, uint32 instanceId = 0, uint32 phaseMask = 0)
     {
         if (_count > 0)
         {
             size_t lastIdx = (_head + CAPACITY - 1) % CAPACITY;
-            if (_entries[lastIdx].mapId == mapId)
+            if (_entries[lastIdx].mapId == mapId && _entries[lastIdx].instanceId == instanceId &&
+                _entries[lastIdx].phaseMask == phaseMask)
             {
                 float dx = x - _entries[lastIdx].x;
                 float dy = y - _entries[lastIdx].y;
@@ -382,13 +399,14 @@ public:
             }
         }
 
-        _entries[_head] = SafePosition{x, y, z, mapId, now};
+        _entries[_head] = SafePosition{x, y, z, mapId, now, instanceId, phaseMask};
         _head = (_head + 1) % CAPACITY;
         if (_count < CAPACITY)
             ++_count;
     }
 
-    std::optional<SafePosition> FindBacktrackTarget(float curX, float curY, float curZ, uint32 mapId, size_t skipCount = 0) const
+    std::optional<SafePosition> FindBacktrackTarget(float curX, float curY, float curZ, uint32 mapId,
+        size_t skipCount = 0, uint32 instanceId = 0, uint32 phaseMask = 0) const
     {
         if (_count == 0)
             return std::nullopt;
@@ -398,7 +416,7 @@ public:
         {
             size_t idx = (_head + CAPACITY - 1 - i) % CAPACITY;
             SafePosition const& sp = _entries[idx];
-            if (sp.mapId != mapId)
+            if (sp.mapId != mapId || sp.instanceId != instanceId || sp.phaseMask != phaseMask)
                 continue;
 
             float dx = curX - sp.x;
@@ -427,10 +445,17 @@ private:
 struct NopathCacheEntry
 {
     MoveOwner owner = MoveOwner::None;
+    MovementMapContext map;
     float x = 0.0f;
     float y = 0.0f;
     float z = 0.0f;
-    uint32 expiresAtMs = 0;
+    float startX = 0.0f;
+    float startY = 0.0f;
+    float startZ = 0.0f;
+    bool swimming = false;
+    ObjectGuid groupGuid;
+    PlayerPathResult refusal;
+    Movement::PlayerNavigation::Recovery recovery;
 };
 
 struct SharedNoPathContext
@@ -603,21 +628,26 @@ struct MovementRequest
 {
     ObjectGuid botGuid;
     MoveOwner owner = MoveOwner::None;
+    MovementMapContext map;
     uint64 goalId = 0;
+    ObjectGuid groupGuid;
     uint64 requestGeneration = 0;   // Navigate transaction identity
     uint64 movementCommandId = 0;   // actual committed locomotion token commandId
     float x = 0.0f;
     float y = 0.0f;
     float z = 0.0f;
     float acceptRadius = 0.0f;
+    bool preserveGoalHeight = false;
     uint32 startedAt = 0;
     uint32 lastCallAt = 0;
     NavProgress progress;         // best distances, last progress, recovery stage (BotNavProgress.h)
+    Movement::PlayerNavigation::Recovery navigation;
+    uint64 refusedCommandId = 0;
     uint32 legs = 0;
     uint32 lastIssueAt = 0;
     float legX = 0.0f;
     float legY = 0.0f;
-    float legZ = 0.0f;
+    NavSplineCursor legProgress;
     bool detour = false;
     float detourX = 0.0f;
     float detourY = 0.0f;
@@ -646,16 +676,26 @@ struct BotLocomotionRecord
     ObjectGuid targetGuid;
     float targetDist = 0.0f;
     float targetAngle = 0.0f;
+    std::optional<float> formationColumnRange;
     float chaseMinRange = 0.0f;
     float chaseMaxRange = 0.0f;
     float chaseAngle = 0.0f;
     uint32 issuedAtMs = 0;
     uint32 holdUntilMs = 0;
     uint32 lastUpdateMs = 0;
+    MovementMapContext pointMap;
+    ObjectGuid pointGroup;
+    Movement::PlayerNavigation::Recovery pointNavigation;
+};
+
+struct MountTelemetry
+{
+    uint32 attempts = 0, successes = 0, attemptAt = 0, successAt = 0, spell = 0, castTime = 0, result = 0;
 };
 
 struct BotMountRecord
 {
+    MountTelemetry telemetry;
     MountState state = MountState::Unmounted;
     uint64 mountGeneration = 0;
     uint64 castingGeneration = 0;

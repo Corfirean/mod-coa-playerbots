@@ -8,6 +8,7 @@
  */
 
 #include "BotBattlegroundAI.h"
+#include "BotBattlegroundHumanlike.h"
 #include "BotAI.h"
 #include "BotBattlegroundRoutes.h"
 #include "BotSpecStats.h"
@@ -147,6 +148,7 @@ uint32 GetRacialGroundMount(Player* bot)
 
 void BotBattlegroundAI::Forget(ObjectGuid botGuid)
 {
+    BotBattlegroundHumanlike::Forget(botGuid);
     auto it = s_bgStates.find(botGuid);
     if (it == s_bgStates.end())
         return;
@@ -435,6 +437,13 @@ bool BotBattlegroundAI::Update(Player* bot, uint32 diff)
 
     BotBGState& state = s_bgStates[bot->GetGUID()];
     BattlegroundStatus status = bg->GetStatus();
+
+    if (BotBattlegroundHumanlike::Active(bot))
+    {
+        bool handled = BotBattlegroundHumanlike::Update(bot, diff);
+        if (status == STATUS_IN_PROGRESS || status == STATUS_WAIT_JOIN)
+            return handled;
+    }
 
     if (status == STATUS_WAIT_JOIN)
     {

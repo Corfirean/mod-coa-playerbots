@@ -473,8 +473,8 @@ namespace EncounterHandlers
         if (Pet* pet = bot->GetPet())
         {
             if (pet->IsAlive() && pet->GetVictim() &&
-                (pet->GetVictim()->GetTypeId() == TYPEID_PLAYER ||
-                 (!part.assignedTargetGuid.IsEmpty() && pet->GetVictim()->GetGUID() == part.assignedTargetGuid)))
+                (pet->GetVictim()->IsPlayer() ||
+                 part.role == EncounterRole::DuelistA || part.role == EncounterRole::DuelistB))
             {
                 pet->AttackStop();
             }
@@ -514,7 +514,8 @@ namespace EncounterHandlers
 
         if (part.originalFaction != 0 && bot->GetFaction() != part.originalFaction)
         {
-            bot->SetFaction(part.originalFaction);
+            if (!bot->InBattleground())
+                bot->SetFaction(part.originalFaction);
             part.originalFaction = 0;
         }
 

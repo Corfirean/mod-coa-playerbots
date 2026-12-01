@@ -31,9 +31,7 @@
  */
 
 #include "BotAI.h"
-#include "dungeon/DcNeverTargetRegistry.h"
-#include "dungeon/DungeonRoster.h"
-#include "dungeon/DungeonRuntime.h"
+#include "NexusSurvivalPolicy.h"
 #include "BotSpecStats.h"
 #include "AscensionCollectibleSpellData.h"
 #include "BotClassRotations.h"
@@ -89,12 +87,17 @@
 #include "DatabaseEnv.h"
 #include "DBCStructure.h"
 #include "GameObject.h"
+#include "InstanceScript.h"
+#include "LFGMgr.h"
+#include "Map.h"
 #include "GridNotifiers.h"
 #include "GridNotifiersImpl.h"
 #include "Group.h"
 #include "Item.h"
 #include "BotAvoidance.h"
 #include "BotBattlegroundAI.h"
+#include "BotBattlegroundHumanlike.h"
+#include "BattlegroundPolicy.h"
 #include "BotDungeonEncounters.h"
 #include "BotFlee.h"
 #include "BotFormations.h"
@@ -1100,7 +1103,7 @@ public:
     RepairNpcCheck(Player* bot, float range) : _bot(bot), _range(range) { }
     bool operator()(Creature* creature)
     {
-        if (!creature->IsAlive() || !creature->IsArmorer())
+        if (!creature->IsAlive() || !creature->IsArmorer() || creature->IsHostileTo(_bot))
             return false;
         if (!_bot->IsWithinDistInMap(creature, _range))
             return false;
@@ -1242,6 +1245,8 @@ void TryMaintainEquipment(Player* bot, BotRole role, bool force)
             }
             LOG_DEBUG(BotAI::BotDebugLog::LoggerName(bot->GetGUID()), "BotAI: bot '{}' repaired gear at '{}' for {} copper{}.",
                 bot->GetName(), repairNpc->GetName(), cost, credit ? " (the rest free)" : "");
+            LOG_INFO("module.coa-playerbots", "BOT_REPAIR_RESULT guid={} cost={} credit={}",
+                bot->GetGUID().GetCounter(), cost, uint32(credit));
         }
     }
 
@@ -1784,6 +1789,10 @@ public:
         //    generalizes to every current and future dummy-shaped NPC regardless of name.
         if (Creature const* creature = u->ToCreature())
         {
+            if (creature->GetEntry() == 26793 && _me->GetMapId() == 576
+                && !BotDungeonEncounters::IsEncounterCompleted(_me->FindMap(), 26794))
+                return false;
+
             // Confirmed live -- reported again after this realm's own custom test dummies
             // ("CoA Test Attacking Dummy", "CoA Test Demon Dummy", etc.) turned out to use
             // entirely different AI scripts (npc_coa_test_attacking_dummy, npc_coa_test_
@@ -2181,7 +2190,8 @@ std::string AutoDungeonWaitReason(Player* tank, Group* group)
     static std::unordered_map<ObjectGuid, WaitState> states;
     WaitState& st = states[tank->GetGUID()];
     uint32 const now = getMSTime();
-    if (now < st.giveUpUntilMs)
+    bool const nexus = tank->GetMapId() == 576;
+    if (!nexus && now < st.giveUpUntilMs)
         return {};
 
     float const farLimit = st.waiting ? 25.0f : 35.0f;
@@ -2201,8 +2211,9 @@ std::string AutoDungeonWaitReason(Player* tank, Group* group)
         else if (member->GetMap() != tank->GetMap() || tank->GetDistance(member) > farLimit)
         {
             reason = member->GetName() + " is too far behind";
-            straggler = member;
-        }
+        else if (nexus && BotAI::GetRole(member->GetGUID()) == BotRole::Healer
+            && !tank->IsWithinLOSInMap(member))
+            reason = member->GetName() + " has no healing line of sight";
         else if (member->getPowerType() == POWER_MANA && member->GetMaxPower(POWER_MANA) > 0 &&
                  member->GetPower(POWER_MANA) * 100.0f / member->GetMaxPower(POWER_MANA) < manaLimit)
             reason = member->GetName() + " is low on mana";
@@ -2220,17 +2231,7 @@ std::string AutoDungeonWaitReason(Player* tank, Group* group)
         st.waiting = true;
         st.sinceMs = now;
     }
-    else if (DungeonRuntime::Enabled() && straggler && now - st.sinceMs > 45000 && straggler->GetMap() == tank->GetMap())
-    {
-        // A member that has been left behind for good (it died and came back at the entrance, or lost the way) is called to the tank, the way
-        // a meeting stone or a summon would: waiting for it costs two and a half minutes every few minutes of the run. Soak test: Blood Furnace.
-        LOG_INFO("module.coa-playerbots", "AutoDungeon: tank '{}' calls '{}' to the group ({:.0f} yd behind; it stands at {:.0f} {:.0f} {:.0f}, the tank at {:.0f} {:.0f} {:.0f}, teleport pending {}).",
-            tank->GetName(), straggler->GetName(), tank->GetDistance(straggler), straggler->GetPositionX(), straggler->GetPositionY(), straggler->GetPositionZ(),
-            tank->GetPositionX(), tank->GetPositionY(), tank->GetPositionZ(), straggler->IsBeingTeleported());
-        straggler->NearTeleportTo(tank->GetPositionX(), tank->GetPositionY(), tank->GetPositionZ() + 0.5f, straggler->GetOrientation());
-        st.sinceMs = now;
-    }
-    else if (now - st.sinceMs > 150000)
+    else if (NexusSurvivalPolicy::CanBypassReadiness(nexus, now - st.sinceMs > 150000))
     {
         st.waiting = false;
         st.giveUpUntilMs = now + 120000;
@@ -2238,6 +2239,43 @@ std::string AutoDungeonWaitReason(Player* tank, Group* group)
         return {};
     }
     return reason;
+}
+
+bool KeepsNexusHealingContact(Player* bot, float x, float y, float z)
+{
+    Group* group = bot->GetGroup();
+    if (bot->GetMapId() != 576 || !group || !sBotMgr->IsAutoDungeonModeEnabled(group->GetLeaderGUID()))
+        return true;
+    Player* anchor = nullptr;
+    for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
+        if (Player* member = ref->GetSource(); member && member != bot && member->IsAlive()
+            && bot->IsInMap(member))
+        {
+            BotRole role = BotAI::GetRole(member->GetGUID());
+            if (role == BotRole::Healer)
+            {
+                anchor = member;
+                break;
+            }
+            if (role == BotRole::Tank)
+                anchor = member;
+        }
+    if (!anchor)
+        return true;
+    float distance = std::hypot(std::hypot(x - anchor->GetPositionX(), y - anchor->GetPositionY()),
+        z - anchor->GetPositionZ());
+    return NexusSurvivalPolicy::KeepsHealingContact(bot->GetDistance(anchor), distance)
+        && bot->GetMap()->isInLineOfSight(x, y, z + 2.0f, anchor->GetPositionX(), anchor->GetPositionY(),
+            anchor->GetPositionZ() + 2.0f, bot->GetPhaseMask(), LINEOFSIGHT_ALL_CHECKS,
+            VMAP::ModelIgnoreFlags::Nothing);
+}
+
+bool NeedsNexusEmergencyHeal(Player* bot)
+{
+    Group* group = bot->GetGroup();
+    return bot->GetMapId() == 576 && group && sBotMgr->IsAutoDungeonModeEnabled(group->GetLeaderGUID())
+        && BotAI::GetRole(bot->GetGUID()) == BotRole::Healer
+        && bot->GetHealthPct() < sConfigMgr->GetOption<float>("CoaBots.Healer.CriticalHealPct", 50.0f);
 }
 
 // A mob that has turned on a damage dealer or the healer belongs on the tank. Standing and fighting it there, or running anywhere else, drags the
@@ -2251,6 +2289,8 @@ bool RunToTankIfTargeted(Player* bot)
     if (!map || (!map->IsDungeon() && !map->IsRaid()))
         return false;
     if (BotAI::GetRole(bot->GetGUID()) == BotRole::Tank)
+        return false;
+    if (NeedsNexusEmergencyHeal(bot))
         return false;
 
     Player* tank = nullptr;
@@ -2269,7 +2309,7 @@ bool RunToTankIfTargeted(Player* bot)
     bool targeted = false;
     for (Unit* attacker : bot->getAttackers())
     {
-        if (attacker && attacker->IsAlive() && attacker->GetTypeId() == TYPEID_UNIT && attacker->GetVictim() == bot)
+        if (attacker && attacker->IsAlive() && attacker->IsCreature() && attacker->GetVictim() == bot)
         {
             targeted = true;
             break;
@@ -2323,7 +2363,13 @@ void MarkBossUnreachable(ObjectGuid leader, uint64 spawnId)
     _autoDungeonBossProgress.erase(leader);
 }
 
-// The dungeon "boss checklist": true once every CREATURE_FLAG_EXTRA_DUNGEON_BOSS/world-boss spawn
+bool IsDungeonBossSpawn(CreatureTemplate const* info, bool hasEncounterData)
+{
+    return hasEncounterData || info->HasFlagsExtra(CREATURE_FLAG_EXTRA_DUNGEON_BOSS)
+        || info->rank == CREATURE_ELITE_WORLDBOSS;
+}
+
+// The dungeon "boss checklist": true once every encounter/explicitly flagged/world-boss spawn
 // on this map is cleared (via real DungeonEncounter data where it exists, BotMgr's _clearedBosses
 // fallback otherwise). Confirmed live (2026-09-27): without this, TryAutoPullInInstance's own boss
 // scan correctly stops once every boss is dead (its candidate list goes empty), but the earlier
@@ -2335,18 +2381,18 @@ bool IsDungeonFullyCleared(Map* map, Player* leader)
     CreatureDataContainer const& allCreatures = sObjectMgr->GetAllCreatureData();
     for (auto const& [spawnId, data] : allCreatures)
     {
-        if (data.mapid != map->GetId())
+        if (data.mapid != map->GetId() || !(data.spawnMask & (1u << map->GetSpawnMode())))
             continue;
 
         CreatureTemplate const* cinfo = sObjectMgr->GetCreatureTemplate(data.id);
         if (!cinfo)
             continue;
 
-        bool isBoss = cinfo->HasFlagsExtra(CREATURE_FLAG_EXTRA_DUNGEON_BOSS) || (cinfo->rank == CREATURE_ELITE_WORLDBOSS);
+        bool hasEncounterData = BotDungeonEncounters::HasEncounterData(map, data.id);
+        bool isBoss = IsDungeonBossSpawn(cinfo, hasEncounterData);
         if (!isBoss)
             continue;
 
-        bool hasEncounterData = BotDungeonEncounters::HasEncounterData(map, data.id);
         bool cleared = hasEncounterData
             ? BotDungeonEncounters::IsEncounterCompleted(map, data.id)
             : sBotMgr->IsBossCleared(leader->GetGUID(), data.id);
@@ -2356,100 +2402,291 @@ bool IsDungeonFullyCleared(Map* map, Player* leader)
     return true;
 }
 
-// A fight that goes nowhere: the same creatures keep a group in combat, their health does not move and nobody of the group is hurt (a pack
-// that cannot be reached across water or a ledge, creatures that keep evading). Soak test: a group stood in such a fight in Blackfathom Deeps
-// for 42 minutes. After a long time without any change the group gives those creatures up for five minutes and drops the combat.
-struct StalemateWatch
+bool TryAdvancePastNexusFrayers(Player* bot, Unit* target)
 {
-    uint32 lastTickMs = 0;
-    uint32 lastProgressMs = 0;
-    float lastMobHp = -1.0f;
-    float lastMemberHp = -1.0f;
-};
-std::unordered_map<ObjectGuid, StalemateWatch> s_stalemate;
-constexpr uint32 STALEMATE_MS = 150 * 1000;
-constexpr uint32 STALEMATE_BOSS_MS = 420 * 1000;
+    Map* map = bot->FindMap();
+    Group* group = bot->GetGroup();
+    if (!map || map->GetId() != 576 || !group
+        || !sBotMgr->IsAutoDungeonModeEnabled(group->GetLeaderGUID())
+        || BotDungeonEncounters::IsEncounterCompleted(map, 26794))
+        return false;
+    if (bot->IsNonMeleeSpellCast(false, false, true))
+        return false;
+    InstanceMap* instanceMap = map->ToInstanceMap();
+    InstanceScript* instance = instanceMap ? instanceMap->GetInstanceScript() : nullptr;
+    if (!instance)
+        return false;
+    if (target && (!target->ToCreature() || target->ToCreature()->GetEntry() != 26793))
+        return false;
 
-void BreakGroupStalemate(Player* tank, Group* group)
-{
-    uint32 const now = getMSTime();
-    StalemateWatch& w = s_stalemate[group->GetGUID()];
-    if (!w.lastProgressMs || now - w.lastTickMs > 8000)
-    {
-        w = StalemateWatch{};
-        w.lastProgressMs = now;
-    }
-    w.lastTickMs = now;
-
-    std::vector<Unit*> mobs;
-    float memberHp = 0.0f;
-    bool boss = false;
-    auto addMob = [&](Unit* u)
-    {
-        if (!u || !u->IsAlive() || u->GetTypeId() != TYPEID_UNIT || std::find(mobs.begin(), mobs.end(), u) != mobs.end())
-            return;
-        mobs.push_back(u);
-        if (Creature* c = u->ToCreature(); c && (c->IsDungeonBoss() || c->isWorldBoss()))
-            boss = true;
-    };
-    for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+    Player* tank = nullptr;
+    bool hasFrayer = false;
+    for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
     {
         Player* member = ref->GetSource();
-        if (!member || !member->IsAlive() || member->GetMapId() != tank->GetMapId())
-            continue;
-        memberHp += float(member->GetHealth());
+        if (!member || !member->IsAlive() || !member->IsInWorld() || !bot->IsInMap(member))
+            return false;
+        if (BotAI::GetRole(member->GetGUID()) == BotRole::Tank)
+            tank = member;
         for (Unit* attacker : member->getAttackers())
-            addMob(attacker);
-        addMob(member->GetVictim());
-        // Creatures the member is in combat with without being attacked or attacking (behind a gate, out of reach, evading): they keep the group
-        // "in combat" all the same. Soak test: a group stood in such a fight in the Nexus for 38 minutes.
-        for (auto const& [guid, combatRef] : member->GetCombatManager().GetPvECombatRefs())
-            if (combatRef)
-                addMob(combatRef->GetOther(member));
+        {
+            if (!attacker || !attacker->IsAlive())
+                continue;
+            Creature* creature = attacker->ToCreature();
+            if (!creature || creature->GetEntry() != 26793)
+                return false;
+            hasFrayer = true;
+        }
     }
-    if (mobs.empty())
+    if (!tank || !hasFrayer)
+        return false;
+    Creature* boss = bot->FindNearestCreature(26794, 250.0f, true);
+    if (!boss)
+        return false;
+    bool bossActive = instance->GetBossState(2) == IN_PROGRESS;
+    if (bossActive && tank->GetDistance(boss) <= 35.0f && tank->IsWithinLOSInMap(boss))
+        return false;
+    if (uint64 spawnId = boss->GetSpawnId())
+        _autoDungeonCommittedBoss[group->GetLeaderGUID()] = spawnId;
+    BotMovement::ForceStopOwner(bot, MoveOwner::Combat);
+    BotMovement::ForceStopOwner(bot, MoveOwner::Avoidance);
+    if (bot == tank)
     {
-        w.lastProgressMs = now;
-        w.lastMobHp = -1.0f;
-        return;
+        for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
+            if (Player* member = ref->GetSource(); member && member != tank && tank->GetDistance(member) > 35.0f)
+            {
+                BotMovement::ForceStopOwner(bot, MoveOwner::AutoDungeon);
+                return true;
+            }
+        Position const& home = bossActive ? boss->GetPosition() : boss->GetHomePosition();
+        BotMovement::Navigate(bot, MoveOwner::AutoDungeon, boss->GetGUID().GetRawValue(),
+            home.GetPositionX(), home.GetPositionY(), home.GetPositionZ(), 8.0f, nullptr, false);
     }
-    float mobHp = 0.0f;
-    for (Unit* m : mobs)
-        mobHp += float(m->GetHealth());
+    else
+        BotMovement::Follow(bot, MoveOwner::AutoDungeon, tank, 3.0f, 0.0f);
+    return true;
+}
 
-    bool const moved = w.lastMobHp < 0.0f || std::fabs(mobHp - w.lastMobHp) > 0.01f * w.lastMobHp || memberHp < w.lastMemberHp * 0.97f;
-    if (moved)
-    {
-        w.lastProgressMs = now;
-        w.lastMobHp = mobHp;
-        w.lastMemberHp = memberHp;
-        return;
-    }
-    if (now - w.lastProgressMs < (boss ? STALEMATE_BOSS_MS : STALEMATE_MS))
-        return;
-
-    std::string names;
-    for (Unit* m : mobs)
-        names += Acore::StringFormat("{}({}) at {:.0f},{:.0f},{:.0f} {:.0f}yd; ", m->GetName(), m->GetEntry(), m->GetPositionX(), m->GetPositionY(), m->GetPositionZ(), tank->GetExactDist(m));
-    LOG_WARN("module.coa-playerbots.dungeon", "Group of '{}': a fight with {} creature(s) made no progress for {} s; breaking it off: {}", tank->GetName(), mobs.size(),
-        (now - w.lastProgressMs) / 1000, names);
-    for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+bool TryRecoverNexusEncounter(Player* bot)
+{
+    Map* map = bot->FindMap();
+    Group* group = bot->GetGroup();
+    if (!map || map->GetId() != 576 || !group
+        || !sBotMgr->IsAutoDungeonModeEnabled(group->GetLeaderGUID())
+        || bot->IsNonMeleeSpellCast(false, false, true) || BotMovement::IsExternallyControlled(bot))
+        return false;
+    InstanceMap* instanceMap = map->ToInstanceMap();
+    InstanceScript* instance = instanceMap ? instanceMap->GetInstanceScript() : nullptr;
+    if (!instance)
+        return false;
+    Player* tank = nullptr;
+    for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
     {
         Player* member = ref->GetSource();
-        if (!member)
-            continue;
-        for (Unit* m : mobs)
-            IgnoreTargetFor(member->GetGUID(), m->GetGUID(), 300000);
-        member->AttackStop();
-        BotMovement::ForceStopOwner(member, MoveOwner::Combat);
+        if (!member || !member->IsAlive() || !member->IsInWorld() || !bot->IsInMap(member))
+            return false;
+        if (BotAI::GetRole(member->GetGUID()) == BotRole::Tank)
+            tank = member;
     }
-    for (Unit* m : mobs)
+    if (!tank)
+        return false;
+    uint32 const bosses[] = { 26731, 26763, 26794, 26723 };
+    for (uint32 index = 0; index < 4; ++index)
     {
-        m->CombatStop(true);
-        if (Creature* c = m->ToCreature(); c && c->AI())
-            c->AI()->EnterEvadeMode();
+        if (instance->GetBossState(index) != IN_PROGRESS)
+            continue;
+        Creature* boss = bot->FindNearestCreature(bosses[index], 1000.0f, true);
+        if (!boss)
+            continue;
+        BotMovement::ForceStopOwner(bot, MoveOwner::Combat);
+        if (bot != tank)
+            BotMovement::Follow(bot, MoveOwner::AutoDungeon, tank, 3.0f, 0.0f);
+        else
+        {
+            Creature* target = bot->IsValidAttackTarget(boss) ? boss : nullptr;
+            if (!target && index == 0)
+                for (uint32 entry : { 26928, 26929, 26930 })
+                    if (Creature* clone = bot->FindNearestCreature(entry, 1000.0f, true);
+                        clone && bot->IsValidAttackTarget(clone))
+                    {
+                        target = clone;
+                        break;
+                    }
+            if (target)
+            {
+                bot->Attack(target, true);
+                BotMovement::Chase(bot, MoveOwner::AutoDungeon, target);
+            }
+            else
+            {
+                Position const& home = boss->GetHomePosition();
+                BotMovement::Navigate(bot, MoveOwner::AutoDungeon, boss->GetGUID().GetRawValue(),
+                    home.GetPositionX(), home.GetPositionY(), home.GetPositionZ(), 8.0f, nullptr, false);
+            }
+        }
+        return true;
     }
-    w = StalemateWatch{};
+    return false;
+}
+
+struct DungeonRepairTrip
+{
+    uint32 mapId;
+    uint32 instanceId;
+    uint32 lastActionMs = 0;
+    bool repaired = false;
+};
+
+std::unordered_map<ObjectGuid, DungeonRepairTrip> _dungeonRepairTrips;
+
+bool TryDungeonRepairTeleport(Player* bot, bool out)
+{
+    if (!bot->IsAlive() || bot->IsInCombat() || BotMovement::IsExternallyControlled(bot)
+        || bot->HasUnitState(UNIT_STATE_JUMPING))
+        return false;
+    float ground = bot->GetPositionZ();
+    bot->UpdateAllowedPositionZ(bot->GetPositionX(), bot->GetPositionY(), ground);
+    if (!std::isfinite(ground) || std::fabs(ground - bot->GetPositionZ()) > 1.0f)
+        return false;
+    BotMovement::ForceStopOwner(bot, MoveOwner::Combat);
+    BotMovement::ForceStopOwner(bot, MoveOwner::AutoDungeon);
+    if (bot->IsMounted())
+        bot->Dismount();
+    bot->RemoveUnitMovementFlag(MOVEMENTFLAG_FALLING | MOVEMENTFLAG_FALLING_FAR);
+    bot->SetFallInformation(0, bot->GetPositionZ());
+    sLFGMgr->TeleportPlayer(bot, out);
+    if (bot->IsBeingTeleportedNear() || bot->IsBeingTeleportedFar())
+        sBotMgr->QueueTeleportAck(bot->GetSession());
+    return true;
+}
+
+bool TryMaintainDungeonEquipment(Player* bot)
+{
+    Group* group = bot->GetGroup();
+    auto found = _dungeonRepairTrips.find(bot->GetGUID());
+    if (!group || !group->isLFGGroup())
+    {
+        if (found != _dungeonRepairTrips.end())
+        {
+            _dungeonRepairTrips.erase(found);
+            BotMovement::ForceStopOwner(bot, MoveOwner::AutoDungeon);
+        }
+        return false;
+    }
+    auto waitForParty = [&]()
+    {
+        for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
+            if (Player* member = ref->GetSource(); member && _dungeonRepairTrips.count(member->GetGUID()))
+            {
+                BotMovement::ForceStopOwner(bot, MoveOwner::Combat);
+                BotMovement::ForceStopOwner(bot, MoveOwner::AutoDungeon);
+                return true;
+            }
+        return false;
+    };
+    if (found == _dungeonRepairTrips.end())
+    {
+        Map* map = bot->FindMap();
+        if (!map || !map->IsDungeon() || !sBotMgr->IsAutoDungeonModeEnabled(group->GetLeaderGUID())
+            || sLFGMgr->GetState(group->GetGUID()) != lfg::LFG_STATE_DUNGEON)
+            return false;
+        if (!bot->IsAlive() || bot->IsInCombat())
+            return false;
+        if (!HasGearBelowRepairThreshold(bot))
+            return waitForParty();
+        found = _dungeonRepairTrips.emplace(bot->GetGUID(),
+            DungeonRepairTrip{bot->GetMapId(), bot->GetInstanceId()}).first;
+        LOG_INFO("module.coa-playerbots", "DUNGEON_REPAIR_START guid={} map={} instance={}",
+            bot->GetGUID().GetCounter(), bot->GetMapId(), bot->GetInstanceId());
+    }
+    if (bot->IsBeingTeleportedNear() || bot->IsBeingTeleportedFar())
+    {
+        sBotMgr->QueueTeleportAck(bot->GetSession());
+        return true;
+    }
+    if (!bot->IsAlive() || bot->IsInCombat())
+        return false;
+    DungeonRepairTrip& trip = found->second;
+    bool inOriginalInstance = bot->GetMapId() == trip.mapId && bot->GetInstanceId() == trip.instanceId;
+    if (trip.repaired && inOriginalInstance)
+    {
+        LOG_INFO("module.coa-playerbots", "DUNGEON_REPAIR_RETURN guid={} map={} instance={}",
+            bot->GetGUID().GetCounter(), bot->GetMapId(), bot->GetInstanceId());
+        _dungeonRepairTrips.erase(found);
+        return waitForParty();
+    }
+    uint32 now = getMSTime();
+    if (trip.lastActionMs && now - trip.lastActionMs < 1000)
+        return true;
+    trip.lastActionMs = now;
+    if (inOriginalInstance)
+    {
+        TryDungeonRepairTeleport(bot, true);
+        return true;
+    }
+    if (!HasGearBelowRepairThreshold(bot))
+    {
+        trip.repaired = true;
+        TryDungeonRepairTeleport(bot, false);
+        return true;
+    }
+    Creature* npc = nullptr;
+    RepairNpcCheck check(bot, 500.0f);
+    Acore::CreatureLastSearcher<RepairNpcCheck> searcher(bot, npc, check);
+    Cell::VisitObjects(bot, searcher, 500.0f);
+    if (!npc)
+        return true;
+    if (!bot->IsWithinDistInMap(npc, INTERACTION_DISTANCE))
+    {
+        BotMovement::Navigate(bot, MoveOwner::AutoDungeon, npc->GetGUID().GetRawValue(),
+            npc->GetPositionX(), npc->GetPositionY(), npc->GetPositionZ(), 2.0f, nullptr, false);
+        return true;
+    }
+    if (!bot->GetNPCIfCanInteractWith(npc->GetGUID(), UNIT_NPC_FLAG_REPAIR))
+        return true;
+    auto before = bot->GetMoney();
+    TryMaintainEquipment(bot, BotAI::GetRole(bot->GetGUID()), false);
+    LOG_INFO("module.coa-playerbots", "DUNGEON_REPAIR_VISIT guid={} npc={} moneyBefore={} moneyAfter={} remaining={}",
+        bot->GetGUID().GetCounter(), npc->GetGUID().GetCounter(), before, bot->GetMoney(),
+        uint32(HasGearBelowRepairThreshold(bot)));
+    return true;
+}
+
+bool TryActivateNexusContainment(Player* bot, Map* map)
+{
+    if (map->GetId() != 576)
+        return false;
+    InstanceMap* instanceMap = map->ToInstanceMap();
+    InstanceScript* instance = instanceMap ? instanceMap->GetInstanceScript() : nullptr;
+    constexpr uint32 finalBoss = 3;
+    constexpr uint32 firstSphere = 5;
+    if (!instance || instance->GetBossState(finalBoss) == DONE)
+        return false;
+    for (uint32 index = 0; index < finalBoss; ++index)
+        if (instance->GetBossState(index) != DONE)
+            return false;
+
+    uint32 const sphereEntries[] = { 188526, 188527, 188528 };
+    for (uint32 index = 0; index < 3; ++index)
+    {
+        if (instance->GetBossState(firstSphere + index) == DONE)
+            continue;
+        GameObject* sphere = bot->FindNearestGameObject(sphereEntries[index], 100.0f, true);
+        if (!sphere || !sphere->isSpawned() || sphere->HasGameObjectFlag(GO_FLAG_NOT_SELECTABLE))
+            continue;
+        if (!sphere->IsWithinDistInMap(bot, sphere->GetInteractionDistance()))
+            BotMovement::Navigate(bot, MoveOwner::AutoDungeon, sphere->GetGUID().GetRawValue(),
+                sphere->GetPositionX(), sphere->GetPositionY(), sphere->GetPositionZ(), 2.0f, nullptr, false);
+        else
+        {
+            BotMovement::ForceReleaseOwner(bot, MoveOwner::AutoDungeon);
+            sphere->Use(bot);
+            LOG_INFO("module.coa-playerbots", "AutoDungeon: '{}' uses Nexus containment sphere {}.",
+                bot->GetName(), sphereEntries[index]);
+        }
+        return true;
+    }
+    return false;
 }
 
 // Opt-in "Auto Dungeon Mode" (BotMgr::SetAutoDungeonMode, toggled via .botcmd autodungeon on/off
@@ -2526,6 +2763,9 @@ void TryAutoPullInInstance(Player* bot)
         BotMovement::ForceReleaseOwner(bot, MoveOwner::AutoDungeon);
         return;
     }
+
+    if (TryActivateNexusContainment(bot, map))
+        return;
 
     // 1. Pull nearby hostile creature
     Unit* target = nullptr;
@@ -2681,7 +2921,12 @@ void TryAutoPullInInstance(Player* bot)
 
     for (auto const& [spawnId, data] : allCreatures)
     {
-        if (data.mapid != map->GetId())
+        if (data.mapid != map->GetId() || !(data.spawnMask & (1u << map->GetSpawnMode())))
+            continue;
+        if (map->GetId() == 576 && data.id == 26723
+            && (!BotDungeonEncounters::IsEncounterCompleted(map, 26731)
+                || !BotDungeonEncounters::IsEncounterCompleted(map, 26763)
+                || !BotDungeonEncounters::IsEncounterCompleted(map, 26794)))
             continue;
 
         bool hasEncounterData = BotDungeonEncounters::HasEncounterData(map, data.id);
@@ -2695,7 +2940,7 @@ void TryAutoPullInInstance(Player* bot)
         if (!cinfo)
             continue;
 
-        bool isBoss = cinfo->HasFlagsExtra(CREATURE_FLAG_EXTRA_DUNGEON_BOSS) || (cinfo->rank == CREATURE_ELITE_WORLDBOSS);
+        bool isBoss = IsDungeonBossSpawn(cinfo, hasEncounterData);
         if (!isBoss)
             continue;
 
@@ -3582,7 +3827,7 @@ void ResumeFollowingLeader(Player* bot, BotAIState& state)
     }
 
     Player* leader = ObjectAccessor::FindPlayer(group->GetLeaderGUID());
-    if (!leader || leader == bot)
+    if (!leader)
     {
         ClearActiveFollow(bot);
         return;
@@ -3623,8 +3868,22 @@ void ResumeFollowingLeader(Player* bot, BotAIState& state)
         Player* targetToFollow = tank ? tank : leader;
         if (targetToFollow && targetToFollow != bot)
         {
+            if (bot->GetMapId() == 576 && BotAI::GetRole(bot->GetGUID()) == BotRole::Healer
+                && !bot->IsWithinLOSInMap(targetToFollow))
+            {
+                BotMovement::Navigate(bot, MoveOwner::Travel, targetToFollow->GetGUID().GetRawValue(),
+                    targetToFollow->GetPositionX(), targetToFollow->GetPositionY(), targetToFollow->GetPositionZ(),
+                    0.5f, nullptr, false);
+                return;
+            }
             BotMovement::Follow(bot, MoveOwner::Travel, targetToFollow, BotAI::ComputeFollowDistance(bot), BotAI::ComputeFollowAngle(bot));
         }
+        return;
+    }
+
+    if (leader == bot)
+    {
+        ClearActiveFollow(bot);
         return;
     }
 
@@ -4594,6 +4853,26 @@ void UpdateSoloWorld(Player* bot, uint32 diff, BotAIState& state)
 // value, except for Support, which fights like Dps (combatRole) but must still find its own
 // Support-tagged profile (profileRole), not silently fail profile lookup and fall back to the
 // generic spellbook chain forever.
+Unit* PrioritizeNexusTender(Player* bot, Unit* current, BotRole role)
+{
+    if (bot->GetMapId() != 576 || role == BotRole::Tank || !bot->GetGroup()
+        || !sBotMgr->IsAutoDungeonModeEnabled(bot->GetGroup()->GetLeaderGUID()))
+        return current;
+    std::list<Creature*> tenders;
+    bot->GetCreatureListWithEntryInGrid(tenders, 28231, 45.0f);
+    Unit* best = nullptr;
+    float distance = 45.0f;
+    for (Creature* tender : tenders)
+        if (tender->IsAlive() && bot->IsValidAttackTarget(tender) && bot->IsWithinLOSInMap(tender)
+            && TargetEvaluator::IsEngagedCandidate(bot, tender) && !IsUnitUnderBreakableCrowdControl(tender)
+            && bot->GetDistance(tender) < distance)
+        {
+            best = tender;
+            distance = bot->GetDistance(tender);
+        }
+    return best ? best : current;
+}
+
 void UpdateOffensive(Player* bot, uint32 diff, BotRole combatRole, BotRole profileRole, BotAIState& state)
 {
     CoaBotPerf::Scope perfScope(CoaBotPerf::Metric::Offensive);
@@ -4619,15 +4898,16 @@ void UpdateOffensive(Player* bot, uint32 diff, BotRole combatRole, BotRole profi
             return;
     }
 
-    Unit* target = bot->GetVictim();
+    bool const humanlike = BotBattlegroundHumanlike::Active(bot);
+    Unit* target = humanlike ? BotBattlegroundHumanlike::Target(bot) : bot->GetVictim();
     // Stay means "don't go looking for a fight" -- skip inheriting the leader's target, but
     // an existing victim (e.g. a Pull that just fired) and the attacker-retaliation fallback
     // below both still apply, since Stay is about not *initiating*, not about refusing to
     // fight at all.
-    if (!target && state.manualCommand != BotManualCommand::Stay)
+    if (!humanlike && !target && state.manualCommand != BotManualCommand::Stay)
         target = FindGroupCombatTarget(bot, bot->GetGroup());
 
-    if (!target && bot->InBattleground())
+    if (!humanlike && !target && bot->InBattleground())
         target = BotBattlegroundAI::FindHostilePvPTarget(bot, 40.0f);
 
     // Being attacked does not, by itself, make a Player "have a victim" -- Unit::GetVictim()
@@ -4635,7 +4915,7 @@ void UpdateOffensive(Player* bot, uint32 diff, BotRole combatRole, BotRole profi
     // client behaves too: nothing auto-retaliates without an explicit attack action). Without
     // this, a bot with no group/leader (or whose leader isn't fighting) would just stand there
     // and take free hits from anything that aggroes it with no retaliation at all.
-    if (!target)
+    if (!humanlike && !target)
     {
         for (Unit* attacker : bot->getAttackers())
         {
@@ -4649,7 +4929,7 @@ void UpdateOffensive(Player* bot, uint32 diff, BotRole combatRole, BotRole profi
 
     // Comprehensive combat reference check: casters, channelers, and ranged enemies that do not
     // register in melee getAttackers() are captured directly from the unit's active CombatReferences.
-    if (!target && bot->IsInCombat())
+    if (!humanlike && !target && bot->IsInCombat())
     {
         for (auto const& pair : bot->GetCombatManager().GetPvECombatRefs())
         {
@@ -4696,7 +4976,8 @@ void UpdateOffensive(Player* bot, uint32 diff, BotRole combatRole, BotRole profi
     // drop a boss for a loose add that barely tapped a full-HP DPS -- see ThreatEvaluator. Old
     // FindAllyThreatenedTarget kept as-is (item 23) in case this ever needs a plain fallback.
     bool threatOverride = false;
-    if (combatRole == BotRole::Tank && state.manualCommand != BotManualCommand::Stay)
+    if (!humanlike && combatRole == BotRole::Tank
+        && state.manualCommand != BotManualCommand::Stay)
     {
         // ThreatDecision distinguishes "no real candidates at all" from "found candidates, none
         // warrant switching" (item 8, Phase 2 fixup) -- the plain first-match legacy fallback
@@ -4724,7 +5005,7 @@ void UpdateOffensive(Player* bot, uint32 diff, BotRole combatRole, BotRole profi
     // the bot doesn't ping-pong between similarly-threatening enemies every tick -- see
     // TargetEvaluator. Skipped when ThreatEvaluator just picked this tick's target for a Tank:
     // that's a higher-priority, already-scored decision this shouldn't immediately second-guess.
-    if (target && !threatOverride)
+    if (!humanlike && target && !threatOverride)
     {
         if (Unit* refined = TargetEvaluator::RefineTarget(bot, target))
         {
@@ -4734,6 +5015,10 @@ void UpdateOffensive(Player* bot, uint32 diff, BotRole combatRole, BotRole profi
             target = refined;
         }
     }
+
+    target = PrioritizeNexusTender(bot, target, combatRole);
+    if (BotBattlegroundHumanlike::Active(bot))
+        target = BotBattlegroundHumanlike::Target(bot);
 
     // A creature given up on (see IgnoreTargetFor) is not fought again unless it is the one hitting us.
     if (target && IsIgnoredTarget(bot->GetGUID(), target->GetGUID()) && target->GetVictim() != bot && !bot->getAttackers().count(target))
@@ -4752,12 +5037,9 @@ void UpdateOffensive(Player* bot, uint32 diff, BotRole combatRole, BotRole profi
 
     if (!target || !target->IsAlive() || !bot->IsValidAttackTarget(target))
     {
-        MoveOwner activeOwner = BotMovement::CurrentOwner(bot);
-        if (activeOwner == MoveOwner::Combat
-            || (activeOwner == MoveOwner::None && bot->GetMotionMaster()->GetCurrentMovementGeneratorType() == CHASE_MOTION_TYPE))
-            BotMovement::ForceStopOwner(bot, MoveOwner::Combat);
-        if (activeOwner == MoveOwner::Avoidance && !state.flee.fleeing)
-            BotMovement::ForceStopOwner(bot, MoveOwner::Avoidance);
+        if (TryAdvancePastNexusFrayers(bot, nullptr) || TryRecoverNexusEncounter(bot))
+            return;
+        BotMovement::ForceStopOwner(bot, MoveOwner::Combat);
 
         if (!bot->IsInCombat())
         {
@@ -4851,16 +5133,18 @@ void UpdateOffensive(Player* bot, uint32 diff, BotRole combatRole, BotRole profi
                 "holding spell {}) -- possible AI deadlock.",
                 bot->GetName(), target->GetName(), StuckDetectorRules{}.stallMs, snap.selfHpPct, snap.targetHpPct, snap.castSpellId);
 
-            // A mob nobody is hurting and that is not hurting us (an attacker would have changed one of the two numbers): give it up for a
-            // minute and a half instead of standing in front of it for good.
-            if (snap.targetHpPct >= 99.0f && target->GetVictim() != bot && !bot->getAttackers().count(target))
+            // A stationary target that cannot be engaged yields to the current task before another attempt.
+            if (BattlegroundPolicy::ReleaseStalledTarget(humanlike, snap.targetHpPct,
+                target->GetVictim() == bot || bot->getAttackers().count(target)))
             {
-                IgnoreTargetFor(bot->GetGUID(), target->GetGUID(), 90000);
+                uint32 retryMs = BattlegroundPolicy::CombatRetryDelay(humanlike);
+                IgnoreTargetFor(bot->GetGUID(), target->GetGUID(), retryMs);
                 bot->AttackStop();
                 BotMovement::ForceStopOwner(bot, MoveOwner::Combat);
                 BotMovement::ForceReleaseOwner(bot, MoveOwner::AutoDungeon);
                 state.lastCombatTargetGuid = ObjectGuid::Empty;
-                LOG_INFO("module.coa-playerbots", "STUCK-DETECTOR: bot '{}' gives up '{}' (entry {}) for 90 s.", bot->GetName(), target->GetName(), target->GetEntry());
+                LOG_INFO("module.coa-playerbots", "STUCK-DETECTOR: bot '{}' gives up '{}' (entry {}) for {} ms.",
+                    bot->GetName(), target->GetName(), target->GetEntry(), retryMs);
                 return;
             }
         }
@@ -5005,15 +5289,17 @@ void UpdateOffensive(Player* bot, uint32 diff, BotRole combatRole, BotRole profi
     // persistent ChaseMovementGenerator run does both jobs on its own from here on: it's a
     // no-op whenever already inside its band, and the engine itself decides whether to
     // approach or retreat as the target moves.
+    bool advancingPastFrayers = TryAdvancePastNexusFrayers(bot, target);
     // Ground hazard avoidance (void zones, death and decay, rain of fire, poison clouds)
-    if (BotAvoidance::TryAvoidGroundHazards(bot))
+    if (!advancingPastFrayers && BotAvoidance::TryAvoidGroundHazards(bot))
         return;
 
-    if (RunToTankIfTargeted(bot))
+    if (!advancingPastFrayers && !(bot->GetMapId() == 576 && target->ToCreature()
+        && target->ToCreature()->GetEntry() == 26723) && RunToTankIfTargeted(bot))
         return;
 
     // Boss avoidance (frontal cleaves, point-blank AoE / whirlwind)
-    if (BotAvoidance::TryAvoidBossTelegraphedAttacks(bot, target))
+    if (!advancingPastFrayers && BotAvoidance::TryAvoidBossTelegraphedAttacks(bot, target))
         return;
 
     // Release completed hazard/telegraph Avoidance claim once out of danger so Combat can resume
@@ -5059,36 +5345,29 @@ void UpdateOffensive(Player* bot, uint32 diff, BotRole combatRole, BotRole profi
                     bot->GetSession()->HandlePetActionHelper(pet, pet->GetGUID(), COMMAND_ATTACK,
                         ACT_COMMAND, target->GetGUID());
 
-    if (preferredDist > MELEE_ENGAGE_RANGE)
+    if (!advancingPastFrayers && preferredDist > MELEE_ENGAGE_RANGE)
     {
-        if (!bot->IsWithinLOSInMap(target))
+        bool canRetreat = true;
+        // This core's ChaseMovementGenerator::PositionOkay only enforces a maximum
+        // distance. ChaseRange alone cannot retreat a ranged bot out of its dead zone.
+        // Leave hysteresis below the chase stopping band: collision-distance rounding
+        // can otherwise leave the bot just below 70% forever, skipping every action.
+        if (distance < preferredDist * 0.6f)
         {
-            // Target is obstructed by terrain, wall, or pillar: ChaseRange(preferredDist * 0.7f, preferredDist)
-            // treats distance <= preferredDist as already positioned and never moves to clear LOS.
-            // Close in along the navmesh until line of sight is restored.
-            BotMovement::Chase(bot, MoveOwner::Combat, target, ChaseRange(0.0f, MELEE_ENGAGE_RANGE));
+            float x, y, z;
+            target->GetNearPoint(bot, x, y, z, 0.0f, preferredDist, target->GetAngle(bot));
+            canRetreat = KeepsNexusHealingContact(bot, x, y, z);
+            // Finish repositioning before a stationary filler stops the move -- but only if a move was issued: a refused one (no path to the
+            // point, another movement owner) used to end the tick here every tick and a bot cornered in a dead end never cast again.
+            if (canRetreat && BotMovement::MoveTo(bot, MoveOwner::Combat, x, y, z).IsValid())
+                return;
         }
-        else
-        {
-            // This core's ChaseMovementGenerator::PositionOkay only enforces a maximum
-            // distance. ChaseRange alone cannot retreat a ranged bot out of its dead zone.
-            // Leave hysteresis below the chase stopping band: collision-distance rounding
-            // can otherwise leave the bot just below 70% forever, skipping every action.
-            if (distance < preferredDist * 0.6f)
-            {
-                float x, y, z;
-                target->GetNearPoint(bot, x, y, z, 0.0f, preferredDist, target->GetAngle(bot));
-                // Finish repositioning before a stationary filler stops the move -- but only if a move was issued: a refused one (no path to the
-                // point, another movement owner) used to end the tick here every tick and a bot cornered in a dead end never cast again.
-                if (BotMovement::MoveTo(bot, MoveOwner::Combat, x, y, z).IsValid())
-                    return;
-            }
-            // A comfortable band, not a razor-thin one -- retreats once the enemy closes past
-            // ~70% of preferredDist, holds anywhere between that and preferredDist itself.
-            BotMovement::Chase(bot, MoveOwner::Combat, target, ChaseRange(preferredDist * 0.7f, preferredDist));
-        }
+        // A comfortable band, not a razor-thin one -- retreats once the enemy closes past
+        // ~70% of preferredDist, holds anywhere between that and preferredDist itself.
+        BotMovement::Chase(bot, MoveOwner::Combat, target,
+            ChaseRange(canRetreat ? preferredDist * 0.7f : 0.0f, preferredDist));
     }
-    else
+    else if (!advancingPastFrayers)
     {
         BotMovement::Chase(bot, MoveOwner::Combat, target);
     }
@@ -5457,20 +5736,21 @@ void UpdateHealer(Player* bot, uint32 diff, BotAIState& state)
     if (bot->HasUnitState(UNIT_STATE_STUNNED))
         return;
 
-    if (BotAvoidance::TryAvoidGroundHazards(bot))
+    bool advancingPastFrayers = TryAdvancePastNexusFrayers(bot, nullptr);
+    if (!advancingPastFrayers && BotAvoidance::TryAvoidGroundHazards(bot))
         return;
 
-    if (!state.flee.fleeing && BotMovement::CurrentOwner(bot) == MoveOwner::Avoidance && !bot->isMoving())
-        BotMovement::ForceReleaseOwner(bot, MoveOwner::Avoidance);
-
-    if (RunToTankIfTargeted(bot))
+    if (!advancingPastFrayers && RunToTankIfTargeted(bot))
         return;
 
     // HealUrgencyScore (item 10/#4, Phase 2): missing HP, incoming-damage trend, role, whether
     // an enemy is actively on them, and other healers' already-reserved incoming heals -- not
     // just lowest HP%. See HealEvaluator. Old FindHealTarget kept as-is (item 23) as a plain
     // lowest-HP% fallback for the rare case urgency scoring finds nobody worth healing.
-    Player* healTarget = HealEvaluator::SelectBestHealTarget(bot);
+    bool const nexus = bot->GetMapId() == 576 && bot->GetGroup()
+        && sBotMgr->IsAutoDungeonModeEnabled(bot->GetGroup()->GetLeaderGUID());
+    float const targetSearchRange = nexus ? 120.0f : 60.0f;
+    Player* healTarget = HealEvaluator::SelectBestHealTarget(bot, targetSearchRange);
     if (!healTarget)
         healTarget = FindHealTarget(bot);
     Unit* threat = FindGroupCombatTarget(bot, bot->GetGroup());
@@ -5499,6 +5779,11 @@ void UpdateHealer(Player* bot, uint32 diff, BotAIState& state)
         CombatContext utilityContext = CombatContext::Build(bot, threat);
         if (BotAI::CombatUtility::Execute(bot, utilityContext, diff, state.nextCastAllowedMs))
             return;
+        if (nexus && BotAvoidance::HasActiveNexusSurgeCast(bot))
+        {
+            BotMovement::ForceStopOwner(bot, MoveOwner::Combat);
+            return;
+        }
         // Nobody needs healing right now -- a real healer doesn't stand idle with a full
         // group, they contribute damage. Dps, not Tank: a Healer bot has no business trying
         // to hold aggro just because there's nothing to heal this tick. profileRole is also
@@ -5528,10 +5813,17 @@ void UpdateHealer(Player* bot, uint32 diff, BotAIState& state)
         (bot->GetDistance(healTarget) > healRange || !bot->IsWithinLOSInMap(healTarget));
     if (allyOutOfReach)
     {
-        BotMovement::Chase(bot, MoveOwner::Combat, healTarget, ChaseRange(0.0f, healRange * 0.8f));
+        if (nexus && !bot->IsWithinLOSInMap(healTarget))
+            BotMovement::Navigate(bot, MoveOwner::Combat, healTarget->GetGUID().GetRawValue(),
+                healTarget->GetPositionX(), healTarget->GetPositionY(), healTarget->GetPositionZ(),
+                0.5f, nullptr, false);
+        else
+            BotMovement::Chase(bot, MoveOwner::Combat, healTarget, ChaseRange(0.0f, healRange * 0.8f));
         return;
     }
-    if (threat && threat->IsAlive() && bot->IsValidAttackTarget(threat))
+    if (nexus)
+        BotMovement::ForceStopOwner(bot, MoveOwner::Combat);
+    else if (threat && threat->IsAlive() && bot->IsValidAttackTarget(threat))
     {
         BotMovement::Chase(bot, MoveOwner::Combat, threat, ChaseRange(RANGED_ENGAGE_DISTANCE * 0.7f, RANGED_ENGAGE_DISTANCE));
     }
@@ -5540,9 +5832,10 @@ void UpdateHealer(Player* bot, uint32 diff, BotAIState& state)
         BotMovement::Chase(bot, MoveOwner::Combat, healTarget, ChaseRange(0.0f, healRange - 5.0f));
         return;
     }
-    else if (BotMovement::CurrentOwner(bot) == MoveOwner::Combat ||
-             bot->GetMotionMaster()->GetCurrentMovementGeneratorType() == CHASE_MOTION_TYPE)
+    else
         BotMovement::ForceStopOwner(bot, MoveOwner::Combat);
+
+    TryAdvancePastNexusFrayers(bot, threat);
 
     // The heal cast itself always targets the ally, regardless of which anchor positioning
     // used above -- being out of heal range of healTarget after prioritizing safety from the
@@ -5706,6 +5999,127 @@ bool CorpseIsCamped(Player* bot, Corpse const* corpse, float range, bool* any = 
 //     contested map, and running back would fight the BG's own flow. Just wait where
 //     RepopAtGraveyard already placed the bot (see docs/roles.md's death-handling notes for
 //     what's confirmed vs. still-to-verify here).
+std::mutex nexusRecoveryMutex;
+std::unordered_set<ObjectGuid> nexusRecoveryPending;
+std::unordered_map<ObjectGuid, uint32> nexusWipes;
+std::unordered_set<ObjectGuid> nexusWipeNoted;
+
+bool IsNexusAutoGroup(Player* bot)
+{
+    return bot && bot->FindMap() && bot->GetMapId() == 576 && bot->GetGroup()
+        && sBotMgr->IsAutoDungeonModeEnabled(bot->GetGroup()->GetLeaderGUID());
+}
+
+bool HasActiveNexusCombat(Player* bot)
+{
+    Group* group = bot->GetGroup();
+    if (!group)
+        return false;
+    for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
+    {
+        Player* member = ref->GetSource();
+        if (!member || !member->IsInWorld())
+            continue;
+        if (member->IsInCombat() || !member->getAttackers().empty()
+            || (member->GetPet() && member->GetPet()->IsInCombat()))
+            return true;
+        Map* map = member->FindMap();
+        InstanceMap* dungeon = map && map->GetId() == 576 ? map->ToInstanceMap() : nullptr;
+        if (InstanceScript* instance = dungeon ? dungeon->GetInstanceScript() : nullptr)
+            for (uint32 index = 0; index < 4; ++index)
+                if (instance->GetBossState(index) == IN_PROGRESS)
+                    return true;
+    }
+    return false;
+}
+
+void UpdateNexusAvoidanceDefense(Player* bot, uint32 diff, BotAIState& state)
+{
+    if (!BotAvoidance::IsOutsideActiveNexusSurgeAreas(bot))
+        return;
+    if (state.nextCastAllowedMs > diff)
+    {
+        state.nextCastAllowedMs -= diff;
+        return;
+    }
+    state.nextCastAllowedMs = 0;
+    CombatContext context = CombatContext::Build(bot, FindGroupCombatTarget(bot, bot->GetGroup()));
+    BotAI::CombatUtility::Execute(bot, context, diff, state.nextCastAllowedMs);
+}
+
+SpellInfo const* NexusResurrectionSpell(Player* bot)
+{
+    SpellInfo const* best = nullptr;
+    for (auto const& [id, learned] : bot->GetSpellMap())
+    {
+        if (!learned || learned->State == PLAYERSPELL_REMOVED || !learned->Active)
+            continue;
+        SpellInfo const* info = sSpellMgr->GetSpellInfo(id);
+        if (!info || info->IsPassive() || !info->IsPositive()
+            || (!info->HasEffect(SPELL_EFFECT_RESURRECT) && !info->HasEffect(SPELL_EFFECT_RESURRECT_NEW))
+            || !(info->GetExplicitTargetMask() & (TARGET_FLAG_UNIT_MASK | TARGET_FLAG_CORPSE_MASK)))
+            continue;
+        if (!best || info->SpellLevel > best->SpellLevel)
+            best = info;
+    }
+    return best;
+}
+
+bool NexusHasResurrector(Player* bot)
+{
+    for (GroupReference const* ref = bot->GetGroup()->GetFirstMember(); ref; ref = ref->next())
+        if (Player* member = ref->GetSource(); member && member != bot && member->IsAlive()
+            && member->IsInWorld() && bot->IsInMap(member) && NexusResurrectionSpell(member))
+            return true;
+    return false;
+}
+
+bool TryNexusResurrection(Player* bot)
+{
+    if (!IsNexusAutoGroup(bot) || HasActiveNexusCombat(bot) || bot->IsNonMeleeSpellCast(false, false, true))
+        return false;
+    SpellInfo const* info = NexusResurrectionSpell(bot);
+    if (!info)
+        return false;
+    for (GroupReference const* ref = bot->GetGroup()->GetFirstMember(); ref; ref = ref->next())
+    {
+        Player* member = ref->GetSource();
+        if (!member || member == bot || member->IsAlive() || !member->IsInWorld() || !bot->IsInMap(member)
+            || member->HasPlayerFlag(PLAYER_FLAGS_GHOST) || member->isResurrectRequested())
+            continue;
+        float range = info->GetMaxRange(true, bot);
+        bool lineOfSight = bot->IsWithinLOSInMap(member);
+        if (bot->GetDistance(member) > range || !lineOfSight)
+        {
+            BotMovement::ForceStopOwner(bot, MoveOwner::Travel);
+            BotMovement::Navigate(bot, MoveOwner::Combat, member->GetGUID().GetRawValue(),
+                member->GetPositionX(), member->GetPositionY(), member->GetPositionZ(),
+                lineOfSight ? std::max(3.0f, range * 0.5f) : 0.5f, nullptr, false);
+            return true;
+        }
+        BotMovement::ForceStopOwner(bot, MoveOwner::Combat);
+        BotMovement::ForceStopOwner(bot, MoveOwner::Travel);
+        if (bot->CastSpell(member, info->Id, false) == SPELL_CAST_OK)
+        {
+            LOG_INFO("module.coa-playerbots", "NEXUS_RESURRECT caster={} target={} spell={}",
+                bot->GetGUID().GetCounter(), member->GetGUID().GetCounter(), info->Id);
+            return true;
+        }
+    }
+    return false;
+}
+
+void ClearNexusRecovery(Player* bot, uint32 spellId)
+{
+    bool active = HasActiveNexusCombat(bot);
+    std::lock_guard lock(nexusRecoveryMutex);
+    if (!active && bot->GetGroup())
+        nexusWipeNoted.erase(bot->GetGroup()->GetGUID());
+    if (nexusRecoveryPending.erase(bot->GetGUID()))
+        LOG_INFO("module.coa-playerbots", "NEXUS_RECOVERY guid={} spell={} combat={}",
+            bot->GetGUID().GetCounter(), spellId, uint32(active));
+}
+
 void UpdateDeathHandling(Player* bot, uint32 diff, BotAIState& state)
 {
     // The open-world task survives death: the brain drops its live target and area claims and
@@ -5713,8 +6127,26 @@ void UpdateDeathHandling(Player* bot, uint32 diff, BotAIState& state)
     WorldBrain::OnDeath(bot);
     state.wasDead = true;
 
+    if ((IsNexusAutoGroup(bot) || BotAI::IsNexusRecoveryPending(bot)) && HasActiveNexusCombat(bot))
+    {
+        uint32 spellId = bot->GetResurrectRequestSpellId();
+        SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
+        if (bot->isResurrectRequested()
+            && NexusSurvivalPolicy::CanAcceptResurrection(true, spellId, info && info->CanBeUsedInCombat()))
+        {
+            bot->ResurectUsingRequestData();
+            ClearNexusRecovery(bot, spellId);
+        }
+        return;
+    }
+
     if (bot->HasPlayerFlag(PLAYER_FLAGS_GHOST))
     {
+        if (BotBattlegroundHumanlike::Active(bot))
+        {
+            BotBattlegroundHumanlike::Recover(bot);
+            return;
+        }
         state.awaitingRezGrace = false;
         state.ghostDurationMs += diff;
 
@@ -5722,6 +6154,8 @@ void UpdateDeathHandling(Player* bot, uint32 diff, BotAIState& state)
         // accept spirit resurrection instead of being permanently stuck.
         if (state.ghostDurationMs > GHOST_FAILSAFE_MS)
         {
+            if (IsNexusAutoGroup(bot))
+                return;
             bot->ResurrectPlayer(0.5f, false);
             bot->SpawnCorpseBones();
             state.ghostDurationMs = 0;
@@ -5842,6 +6276,8 @@ void UpdateDeathHandling(Player* bot, uint32 diff, BotAIState& state)
         if (time_t(corpse->GetGhostTime() + bot->GetCorpseReclaimDelay(corpse->GetType() == CORPSE_RESURRECTABLE_PVP)) >
             GameTime::GetGameTime().count())
         {
+            if (IsNexusAutoGroup(bot))
+                return;
             bot->ResurrectPlayer(0.5f, false);
             bot->SpawnCorpseBones();
             state.ghostDurationMs = 0;
@@ -5893,6 +6329,9 @@ void UpdateDeathHandling(Player* bot, uint32 diff, BotAIState& state)
         // every tick until either combat ends or the request expires on its own.
     }
 
+    if (IsNexusAutoGroup(bot) && NexusHasResurrector(bot))
+        return;
+
     if (!state.awaitingRezGrace)
     {
         state.awaitingRezGrace = true;
@@ -5934,6 +6373,59 @@ void AddSC_coa_bot_petition_script()
 
 namespace BotAI
 {
+void PrepareBattleground(Player* bot, uint32 diff)
+{
+    if (BotBattlegroundHumanlike::Active(bot) && bot->IsAlive()
+        && bot->GetBattleground()->GetStatus() == STATUS_WAIT_JOIN && !bot->IsMounted()
+        && !bot->IsNonMeleeSpellCast(false))
+        TryMaintainBuff(bot, diff, states[bot->GetGUID()]);
+}
+
+void NoteNexusDeath(Player* bot)
+{
+    if (!bot || !bot->FindMap() || bot->GetMapId() != 576 || !bot->GetGroup())
+        return;
+    Group* group = bot->GetGroup();
+    std::lock_guard lock(nexusRecoveryMutex);
+    nexusRecoveryPending.insert(bot->GetGUID());
+    bool allUnavailable = true;
+    for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
+        if (Player* member = ref->GetSource(); member && member->IsAlive()
+            && !nexusRecoveryPending.count(member->GetGUID()))
+            allUnavailable = false;
+    if (allUnavailable && nexusWipeNoted.insert(group->GetGUID()).second)
+    {
+        ++nexusWipes[group->GetGUID()];
+        LOG_INFO("module.coa-playerbots", "NEXUS_WIPE leader={} instance={}",
+            group->GetLeaderGUID().GetCounter(), bot->GetInstanceId());
+    }
+}
+
+uint32 GetNexusWipes(Player* bot)
+{
+    std::lock_guard lock(nexusRecoveryMutex);
+    return bot->GetGroup() ? nexusWipes[bot->GetGroup()->GetGUID()] : 0;
+}
+
+bool IsNexusRecoveryPending(Player* bot)
+{
+    std::lock_guard lock(nexusRecoveryMutex);
+    return nexusRecoveryPending.count(bot->GetGUID()) != 0;
+}
+
+bool IsDungeonRepairActive(Player* bot)
+{
+    if (!bot)
+        return false;
+    if (_dungeonRepairTrips.count(bot->GetGUID()))
+        return true;
+    if (Group* group = bot->GetGroup())
+        for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
+            if (Player* member = ref->GetSource(); member && _dungeonRepairTrips.count(member->GetGUID()))
+                return true;
+    return false;
+}
+
 // Training dungeon probe: how many bosses the map has and how many are down, by the rule the auto-dungeon checklist uses.
 void DungeonProgress(Map* map, Player* leader, uint32& total, uint32& done)
 {
@@ -6036,6 +6528,8 @@ void Update(Player* bot, uint32 diff)
     if (bot) CoaBotPerf::MarkDispatch(bot->GetGUID().GetRawValue());
     if (!bot || !bot->IsInWorld())
         return;
+    if (!bot->InBattleground())
+        BotBattlegroundHumanlike::Forget(bot->GetGUID());
 
     BotAIState& state = states[bot->GetGUID()];
 
@@ -6148,8 +6642,22 @@ void Update(Player* bot, uint32 diff)
 
     if (!bot->IsAlive())
     {
+        if (BotBattlegroundHumanlike::Active(bot))
+            BotBattlegroundHumanlike::Update(bot, diff);
         UpdateDeathHandling(bot, diff, state);
         return;
+    }
+    if (IsNexusRecoveryPending(bot))
+    {
+        if (HasActiveNexusCombat(bot))
+        {
+            bot->AttackStop();
+            BotMovement::ForceStopOwner(bot, MoveOwner::Combat);
+            BotMovement::ForceStopOwner(bot, MoveOwner::AutoDungeon);
+            BotMovement::ForceStopOwner(bot, MoveOwner::Travel);
+            return;
+        }
+        ClearNexusRecovery(bot, 0);
     }
     state.ghostDurationMs = 0;
     state.ghostMoveFailMs = 0;
@@ -6184,6 +6692,9 @@ void Update(Player* bot, uint32 diff)
             bot->GetName(), bot->GetMapId(), bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(),
             lead && lead->GetMapId() == bot->GetMapId() ? bot->GetDistance(lead) : -1.0f);
     }
+
+    if (TryMaintainDungeonEquipment(bot))
+        return;
 
     // Resolve any completed or interrupted mount cast
     ResolvePendingMountCast(bot, state);
@@ -6234,6 +6745,14 @@ void Update(Player* bot, uint32 diff)
         state.role = GetRoleForClassSpec(bot->getClass(), activeSpec);
     }
 
+    if (TryNexusResurrection(bot))
+        return;
+    if (BotAvoidance::TryHandleNexusMechanics(bot))
+    {
+        UpdateNexusAvoidanceDefense(bot, diff, state);
+        return;
+    }
+
     // Battleground AI: handles objectives, gates, mount travel, and proactive targeting
     if (bot->InBattleground())
     {
@@ -6270,8 +6789,10 @@ void LoadGatherLootData()
 
 void Forget(ObjectGuid botGuid)
 {
-    CoaBotScheduling::Forget(botGuid);
-    CoaBotScheduling::CancelWork(botGuid);
+    {
+        std::lock_guard lock(nexusRecoveryMutex);
+        nexusRecoveryPending.erase(botGuid);
+    }
     states.erase(botGuid);
     BotAI::ForgetRotationState(botGuid);
     SpellResolver::Invalidate(botGuid);
@@ -6830,6 +7351,19 @@ void SetSuspended(ObjectGuid botGuid, bool suspended)
             WorldBrain::Suspend(bot, SuspendReason::ManualCommand);
         }
     }
+}
+
+uint32 GetBattlegroundSeed(Player* bot)
+{
+    BotAIState& state = states[bot->GetGUID()];
+    EnsurePersonality(bot, state);
+    return state.personality.seed;
+}
+
+bool IsCombatTargetIgnored(Player* bot, Unit* target)
+{
+    return bot && target && IsIgnoredTarget(bot->GetGUID(), target->GetGUID())
+        && target->GetVictim() != bot && !bot->getAttackers().count(target);
 }
 
 BotRole GetRole(ObjectGuid botGuid)
